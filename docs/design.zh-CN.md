@@ -42,7 +42,7 @@ Memex 是一个面向 macOS 的极轻、IO 友好、日常无感的个人行为�
 - `raw.db`：原始事件流与活动片段库（**仅由 `memex-daemon` 单写者写入**）。
 - `memory.db`：派生会话摘要、长期记忆与行为模式库（**仅由 Python `memex` 写入**）。
 - `memex.sock`：本地零延迟事件写入的 Unix Domain Socket（供 Zsh Hook 及本地工具使用）。
-- `config.json`：可选 JSON 配置文件（可自定义 `visual_capture` 目标应用清单、去重阈值与 OCR 调度策略）。
+- `config.json`：可选 JSON 配置文件（可自定义 `visual_capture` 目标应用清单、去重阈值与 OCR 调度策略；Phase 3 的 `privacy` 排除/脱敏规则与 `llm` 多模型路由）。
 - `media/`：Phase 2 去重视觉帧临时存储目录（默认 OCR 完成后立即删除图片，仅保留文本）。
 - `daemon.log`：守护进程轻量日志。
 
@@ -135,16 +135,100 @@ Unix Domain Socket（NDJSON，每行一条 JSON）与 HTTP 接口（`POST /v1/ev
 
 ## 6. `memory.db` 数据表（Python 冷路径）
 
-仅由 Python `memex` 包维护：
-- `cursors(name TEXT PRIMARY KEY, last_event_id INTEGER, updated_ts INTEGER)`
-- `sessions(id INTEGER PRIMARY KEY, start_ts INTEGER, end_ts INTEGER, title TEXT, summary TEXT, project TEXT, people_json TEXT, decisions_json TEXT, open_questions_json TEXT, source_event_ids_json TEXT, created_ts INTEGER)`
-- `memories(id INTEGER PRIMARY KEY, category TEXT, key TEXT, content TEXT, confidence REAL, source_session_ids_json TEXT, created_ts INTEGER, updated_ts INTEGER)`
-- `patterns(id INTEGER PRIMARY KEY, period_start_ts INTEGER, period_end_ts INTEGER, pattern_type TEXT, label TEXT, metrics_json TEXT, created_ts INTEGER)`
+仅由 Python `memex` 包维护。所有时间戳列均为 `INTEGER NOT NULL` 的 Unix 毫秒时间戳。
+
+- `cursors(name TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL, updated_ts INTEGER NOT NULL)` —— `events` 游标供 L1 使用，`l2_sessions` 游标供 L2 使用。
+- `sessions(id INTEGER PRIMARY KEY, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL, title TEXT, summary TEXT, project TEXT, people_json TEXT, decisions_json TEXT, open_questions_json TEXT, source_event_ids_json TEXT, created_ts INTEGER NOT NULL)`
+- `memories(id INTEGER PRIMARY KEY, category TEXT, key TEXT, content TEXT, confidence REAL, source_session_ids_json TEXT, created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL)`
+- `patterns(id INTEGER PRIMARY KEY, period_start_ts INTEGER NOT NULL, period_end_ts INTEGER NOT NULL, pattern_type TEXT, label TEXT, metrics_json TEXT, created_ts INTEGER NOT NULL)`
+- `digest_runs(id INTEGER PRIMARY KEY, started_ts INTEGER NOT NULL, finished_ts INTEGER NOT NULL, tier TEXT, model TEXT, cursor_before INTEGER, cursor_after INTEGER, events_scanned INTEGER, chunks INTEGER, raw_chars INTEGER, compacted_chars INTEGER, compression_ratio REAL, prompt_tokens INTEGER, completion_tokens INTEGER, status TEXT, error TEXT)`
+- 标准 FTS5 索引 `sessions_fts` / `memories_fts`，以及面向 CJK 的 trigram FTS5 索引 `sessions_fts_trigram` / `memories_fts_trigram`，均由 `AFTER INSERT/UPDATE/DELETE` 触发器维护。
+
+`digest_runs` 是压缩过程的可观测性账本：记录每次 L1/L2 运行的 `raw_chars -> compacted_chars -> compression_ratio`、提示/补全 token 用量、实际模型、游标推进情况与状态。完整 DDL 见 [schema.sql](schema.sql)。
 
 ---
 
-## 7. 分阶段演进路线
+## 7. Phase 3：云端 LLM 消化、长期记忆整合与调度
+
+Phase 3 将原游标驱动的冷路径升级为双层云端 LLM 管线。原始事件**绝不**直接发送给模型服务商：每个 chunk 必须先经过五层压缩与降噪管线。
+
+### 7.1 双层消化
+
+- **L1 —— 每小时增量消化（`memex digest`）**：从 `events` 游标之后读取 `raw.db` 新事件，折叠为压缩后的 chunk，交给 L1 模型生成会话摘要，并把 `sessions`、`daily_activity` 模式与 `digest_runs` 指标写入 `memory.db`。
+  - `--dry-run`：只预览摘要，不落库。
+  - `--show-compaction`：打印各来源的原始/压缩后大小、压缩比以及最终打包的 prompt。
+- **L2 —— 每日长期记忆整合（`memex consolidate`）**：从 `l2_sessions` 游标之后读取新会话，并结合相关的既有长期记忆，让 L2 模型输出针对长期记忆（`project`、`decision`、`person`、`preference`、`habit`、`open_question`）的 `add` / `update` / `deprecate` 操作，以及一条 `daily_digest` 模式。LLM 调用失败时，L2 **绝不推进** `l2_sessions` 游标，下次运行自动重试。
+
+### 7.2 五层压缩与降噪管线
+
+- **Layer 1 —— 隐私脱敏与排除网关**：
+  - 内置系统/敏感应用 denylist：`loginwindow`、`SecurityAgentHelper`、`UserNotificationCenter`、`Lark Helper`、`1Password`、`Keychain Access` 等。
+  - 可在 `~/.memex/config.json` 的 `privacy` 下配置 `excluded_apps`、`excluded_domains`、`excluded_keywords`。
+  - 内置密钥/令牌/PII 脱敏：`sk-*` API Key、`ghp_*` GitHub Token、`AKIA*` AWS Key、`AIza*` Google Key、`Bearer` / JWT、PEM 私钥、URL query 中的 `secret` / `token` / password 参数，以及 CLI 的 password 参数，统一替换为 `[REDACTED:<type>]`。
+- **Layer 2 —— 分来源语义事件折叠**：
+  - `system/app_focus`：由 `activity_spans` 焦点摘要替代（过滤空闲、锁屏与 `<3s` 抖动），可去除约 70% 的原始事件噪声。
+  - `browser`（`page_visit` + `page_content`）：过滤 `chrome://`、`about:`、新标签页与 OAuth 跳转；同一 chunk 内按归一化 URL 合并；对 16KB 的 `page_content` 去除导航/页脚/模板噪声，并按每页约 400–600 字符的预算打包关键段落。
+  - `terminal/cmd_exec`：丢弃独立的低信息量导航命令（`ls`、`cd`、`pwd`、`clear`），合并连续重复命令（例如 `pytest` ×5，取最后一次 `exit=0`），保留 git/build/deploy/失败命令。
+  - `clipboard`：chunk 内去重，丢弃少于 4 个字符的条目，并折叠同一 chunk 中已被 terminal/browser 覆盖的复制内容。
+  - `im/screen_ocr`：剥离 IM 界面噪声（飞书/钉钉/Slack 侧边栏标签、孤立时间戳、`99+` 未读角标、`<=2` 字符碎屑），按 `(app, window_title)` 分组，并跨帧做行级去重。
+- **Layer 3 —— 智能切块 + 静默窗口**：
+  - 采用 10 分钟静默窗口（settle window），避免正在进行的连续工作被从中间切断。
+  - 空 chunk 短路：折叠后若已无有效语义信号，直接推进游标而不调用 LLM。
+  - 对超过最大时长（90 分钟）或 token 预算的 chunk 做软切分。
+- **Layer 4 —— 预算化 Prompt 打包**：
+  - 每个 chunk 默认约 3500 token 预算。
+  - 优先级：IM / terminal / browser 正文优先，其次 clipboard，最后焦点摘要。
+  - 超限时按来源分别截断，而不是整源丢弃。
+- **Layer 5 —— 压缩可观测性**：
+  - 每次运行将 `raw_chars -> compacted_chars -> compression_ratio` 以及提示/补全 token 用量记录到 `memory.db` 的 `digest_runs`。
+
+### 7.3 多模型路由
+
+在 `~/.memex/config.json` 中配置云端模型：
+
+```json
+{
+  "llm": {
+    "profiles": {
+      "fast": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_FAST",
+        "model": "fast-model"
+      },
+      "strong": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_STRONG",
+        "model": "strong-model"
+      }
+    },
+    "l1_models": ["fast"],
+    "l2_models": ["strong", "fast"]
+  }
+}
+```
+
+- 按 `l1_models` / `l2_models` 的顺序依次尝试 profile，遇到超时、HTTP 429 或 5xx 自动降级到下一个。
+- L1 的所有 profile 都失败时，回退到本地启发式摘要器。
+- L2 在 LLM 调用失败时不推进 `l2_sessions` 游标，下次运行重试。
+- 仍支持单端点场景的环境变量覆盖：`MEMEX_LLM_API_KEY`、`MEMEX_LLM_BASE_URL`、`MEMEX_LLM_MODEL`。
+
+### 7.4 CJK 友好检索（暂不引入向量）
+
+`memory.db` 保留标准 FTS5 索引（`sessions_fts`、`memories_fts`），并新增 FTS5 **trigram** 虚拟表（`sessions_fts_trigram`、`memories_fts_trigram`），使中文/日文/韩文的子串与短查询无需分词器也能命中。检索仍可叠加 `category`、`project` 与 `time_range` 结构化过滤。向量检索暂不引入。
+
+### 7.5 定时调度
+
+`memex schedule install|status|uninstall` 管理两个轻量级 `ProcessType=Background` LaunchAgent：
+
+- `com.memex.digest-l1`：每小时执行，`StartInterval=3600`，运行 `memex digest`。
+- `com.memex.digest-l2`：每天 23:30 执行，`StartCalendarInterval`，运行 `memex consolidate`。
+
+两个任务均使用文件锁做重入保护，避免上一次长时间运行尚未结束时被下一次调度重叠执行。
+
+---
+
+## 8. 分阶段演进路线
 
 - **Phase 1（已完成）**：Swift `memex-daemon`（工作区/AX/剪贴板/活动片段 + Unix Socket + HTTP + 批量 SQLite WAL/FTS5）、Zsh Hook、Chrome/Arc MV3 扩展、Python CLI + MCP Server + `memory.db` 消化框架。
 - **Phase 2（已完成）**：可配置的办公/IM 软件（飞书 / 钉钉 / Slack）事件触发单窗口截屏（`ScreenCaptureKit` + 内存 64-bit dHash 去重）+ 插电/空闲调度的 Apple Vision 本地 OCR + 行级增量去重 + OCR 后即删图。
-- **Phase 3**：云端 LLM 会话摘要、长期实体/决策记忆提炼与自动化工作流模式挖掘。
+- **Phase 3（已完成）**：双层云端 LLM 消化（L1 `memex digest` + L2 `memex consolidate`）、五层隐私/压缩管线、多模型路由、CJK trigram 检索、`digest_runs` 可观测性与 LaunchAgent 定时调度。

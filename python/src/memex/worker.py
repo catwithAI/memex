@@ -12,24 +12,50 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.request
 import warnings
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Protocol, Sequence
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Literal, Mapping, Protocol, Sequence
 
-from .config import load_config
+try:  # pragma: no cover - POSIX-only (macOS/Linux) in practice
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
+from .compaction import CompactedChunk, CompactionConfig, Compactor
+from .config import (
+    DigestionConfig,
+    load_config,
+    load_digestion_config,
+    load_llm_config,
+    load_user_config,
+)
+from .llm import LLMResponse, ModelRouter
 from .memory_store import MemoryStore
+from .privacy import PrivacyConfig, PrivacyFilter
 from .raw_store import RawStore
 from .util import now_ms, parse_json_object
 
 DEFAULT_CURSOR_NAME = "events"
+DEFAULT_L2_CURSOR_NAME = "l2_sessions"
 DAILY_PATTERN_TYPE = "daily_activity"
+DAILY_DIGEST_PATTERN_TYPE = "daily_digest"
 DEFAULT_CHUNK_GAP_MS = 20 * 60 * 1000  # 20 minutes
 DEFAULT_PROJECT_SWITCH_GAP_MS = 5 * 60 * 1000  # 5 minutes
+DEFAULT_MAX_CHUNK_MS = 90 * 60 * 1000  # 90 minutes
+DEFAULT_SETTLE_MINUTES = 10
 DEFAULT_SCAN_LIMIT = 500
+DEFAULT_L2_LIMIT = 50
+DEFAULT_ACTIVE_MEMORY_LIMIT = 150
+DEFAULT_SPAN_LIMIT = 500
 MAX_PROMPT_EVENTS = 120
+LOCK_POLL_SEC = 0.05
+LOCK_TIMEOUT_SEC = 2.0
 
 ENV_LLM_API_KEY = "MEMEX_LLM_API_KEY"
 ENV_LLM_BASE_URL = "MEMEX_LLM_BASE_URL"
@@ -134,6 +160,22 @@ class DigestResult:
     summaries: list[dict[str, Any]] = field(default_factory=list)
     patterns: list[dict[str, Any]] = field(default_factory=list)
     summarizer: str = ""
+    # Phase 3 observability: settle window, empty-chunk skipping and compaction.
+    unsettled_chunks: int = 0
+    skipped_empty_chunks: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    model_used: str = ""
+    raw_chars: int = 0
+    compacted_chars: int = 0
+    compression_ratio: float = 0.0
+    compaction: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "ok"
+    error: str = ""
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +189,73 @@ class DigestResult:
             "summarizer": self.summarizer,
             "summaries": self.summaries,
             "patterns": self.patterns,
+            "unsettled_chunks": self.unsettled_chunks,
+            "skipped_empty_chunks": self.skipped_empty_chunks,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "model_used": self.model_used,
+            "raw_chars": self.raw_chars,
+            "compacted_chars": self.compacted_chars,
+            "compression_ratio": self.compression_ratio,
+            "compaction": self.compaction,
+            "status": self.status,
+            "error": self.error,
+        }
+
+
+@dataclass(slots=True)
+class ConsolidationResult:
+    """Outcome of one L2 consolidation pass."""
+
+    dry_run: bool
+    cursor_before: int
+    cursor_after: int
+    sessions_processed: int = 0
+    memories_added: int = 0
+    memories_updated: int = 0
+    memories_deprecated: int = 0
+    memories_skipped: int = 0
+    patterns_written: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    model_used: str = ""
+    status: str = "ok"
+    error: str = ""
+    memory_operations: list[dict[str, Any]] = field(default_factory=list)
+    daily_digest: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def operations(self) -> list[dict[str, Any]]:
+        """Alias for :attr:`memory_operations`."""
+        return self.memory_operations
+
+    @property
+    def digest(self) -> dict[str, Any]:
+        """Alias for :attr:`daily_digest`."""
+        return self.daily_digest
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "cursor_before": self.cursor_before,
+            "cursor_after": self.cursor_after,
+            "sessions_processed": self.sessions_processed,
+            "memories_added": self.memories_added,
+            "memories_updated": self.memories_updated,
+            "memories_deprecated": self.memories_deprecated,
+            "memories_skipped": self.memories_skipped,
+            "patterns_written": self.patterns_written,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "model_used": self.model_used,
+            "status": self.status,
+            "error": self.error,
+            "memory_operations": self.memory_operations,
+            "daily_digest": self.daily_digest,
         }
 
 
@@ -174,6 +283,7 @@ def group_events(
     events: Iterable[RawEvent | Mapping[str, Any]],
     gap_ms: int = DEFAULT_CHUNK_GAP_MS,
     project_switch_gap_ms: int = DEFAULT_PROJECT_SWITCH_GAP_MS,
+    max_chunk_ms: int = DEFAULT_MAX_CHUNK_MS,
 ) -> list[Chunk]:
     """Split events into time/project chunks.
 
@@ -181,6 +291,10 @@ def group_events(
     or when the project changes after at least ``project_switch_gap_ms`` of
     separation.  This keeps an interleaved quick tab-switch from shattering a
     single working session.
+
+    ``max_chunk_ms`` is a soft cap: a long run of closely spaced events is
+    split into sub-chunks whose span does not exceed the cap (default 90
+    minutes).  Pass ``0`` (or a non-positive value) to disable the cap.
     """
     chunks: list[Chunk] = []
     current: Chunk | None = None
@@ -209,7 +323,30 @@ def group_events(
 
     if current is not None:
         chunks.append(current)
-    return chunks
+    return _soft_split_chunks(chunks, max_chunk_ms)
+
+
+def _soft_split_chunks(chunks: Iterable[Chunk], max_chunk_ms: int) -> list[Chunk]:
+    """Split chunks whose wall-clock span exceeds ``max_chunk_ms``."""
+    limit = int(max_chunk_ms or 0)
+    if limit <= 0:
+        return list(chunks)
+
+    result: list[Chunk] = []
+    for chunk in chunks:
+        current: list[RawEvent] = []
+        for event in chunk.events:
+            if not current:
+                current.append(event)
+                continue
+            if event.ts - current[0].ts > limit:
+                result.append(Chunk(events=current, project=chunk.project))
+                current = [event]
+            else:
+                current.append(event)
+        if current:
+            result.append(Chunk(events=current, project=chunk.project))
+    return result
 
 
 # ---------------------------------------------------------------- heuristic
@@ -476,6 +613,129 @@ def build_summarizer(env: Mapping[str, str] | None = None) -> Summarizer:
     return HeuristicSummarizer()
 
 
+# ----------------------------------------------------------------- routing
+def _string_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if str(item).strip()]
+    return []
+
+
+def _chunk_summary_from_mapping(
+    parsed: Mapping[str, Any], chunk: Chunk, project: str = ""
+) -> ChunkSummary:
+    """Build a :class:`ChunkSummary` from a model JSON object."""
+    raw_project = parsed.get("project")
+    if isinstance(raw_project, (list, tuple)):
+        resolved_project = ", ".join(str(item).strip() for item in raw_project if str(item).strip())
+    else:
+        resolved_project = str(raw_project or "").strip()
+    return ChunkSummary(
+        title=str(parsed.get("title") or ""),
+        summary=str(parsed.get("summary") or ""),
+        project=resolved_project or project or chunk.project,
+        people=_string_list(parsed.get("people")),
+        decisions=_string_list(parsed.get("decisions")),
+        open_questions=_string_list(parsed.get("open_questions")),
+    )
+
+
+def _raw_event_dict(event: RawEvent) -> dict[str, Any]:
+    """Serialize a :class:`RawEvent` into the mapping the compactor expects."""
+    return {
+        "id": event.id,
+        "ts": event.ts,
+        "source": event.source,
+        "event_type": event.event_type,
+        "app": event.app,
+        "context_key": event.context_key,
+        "text_content": event.text_content,
+        "payload": dict(event.payload),
+    }
+
+
+class RouterSummarizer:
+    """Summarizer backed by :class:`~memex.llm.ModelRouter`.
+
+    Multi-profile fallback, retries and JSON parsing live in the router; on
+    failure the worker (or this class) falls back to the heuristic summarizer.
+    The preferred entry point is :meth:`summarize_compacted`, which sends the
+    already privacy-redacted and token-budgeted ``CompactedChunk.prompt_text``.
+    """
+
+    name = "router"
+
+    SYSTEM_PROMPT = (
+        "You are Memex, a personal activity memory engine. Summarize one "
+        "compacted activity chunk into concise structured JSON with keys: "
+        "title, summary, project, people, decisions, open_questions. Be "
+        "concrete, preserve project names, commands, domains, decisions and "
+        "unresolved questions. Preserve the user's language (Chinese or "
+        "English) exactly as seen in the activity. Return JSON only."
+    )
+
+    def __init__(
+        self,
+        router: ModelRouter,
+        fallback: Summarizer | None = None,
+        tier: Literal["l1", "l2"] = "l1",
+    ) -> None:
+        self.router = router
+        self.fallback = fallback if fallback is not None else HeuristicSummarizer()
+        self.tier = tier
+
+    # ------------------------------------------------------------- prompts
+    @staticmethod
+    def _time_label(ts_ms: int) -> str:
+        return datetime.fromtimestamp(ts_ms / 1000).isoformat()
+
+    def _compacted_prompt(self, compacted: CompactedChunk, chunk: Chunk) -> str:
+        body = compacted.prompt_text.strip()
+        if not body:
+            body = "\n".join(_event_prompt_lines(chunk))
+        project = compacted.project or chunk.project or "unknown"
+        return (
+            f"Project hint: {project}\n"
+            f"Start: {self._time_label(compacted.start_ts or chunk.start_ts)}\n"
+            f"End: {self._time_label(compacted.end_ts or chunk.end_ts)}\n\n"
+            f"Compacted activity:\n{body}"
+        )
+
+    # -------------------------------------------------------------- public
+    def summarize_compacted(
+        self,
+        compacted: CompactedChunk,
+        chunk: Chunk,
+        profile_override: str | None = None,
+    ) -> tuple[ChunkSummary, LLMResponse]:
+        response = self.router.complete_json(
+            tier=self.tier,
+            system_prompt=self.SYSTEM_PROMPT,
+            user_prompt=self._compacted_prompt(compacted, chunk),
+            profile_override=profile_override,
+        )
+        project = compacted.project or chunk.project
+        return _chunk_summary_from_mapping(response.parsed_json, chunk, project), response
+
+    def summarize(self, chunk: Chunk) -> ChunkSummary:  # pragma: no cover - legacy path
+        """Protocol-compatible summary from raw events (no compaction)."""
+        user_prompt = (
+            f"Project hint: {chunk.project or 'unknown'}\n"
+            f"Events:\n" + "\n".join(_event_prompt_lines(chunk))
+        )
+        try:
+            response = self.router.complete_json(
+                tier=self.tier,
+                system_prompt=self.SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+            )
+            return _chunk_summary_from_mapping(response.parsed_json, chunk)
+        except Exception as exc:
+            warnings.warn(f"router summarizer failed ({exc}); using heuristic fallback")
+            return self.fallback.summarize(chunk)
+
+
 # ------------------------------------------------------------------- worker
 def _day_start(ts_ms: int) -> int:
     day = 24 * 60 * 60 * 1000
@@ -484,6 +744,91 @@ def _day_start(ts_ms: int) -> int:
 
 def _day_label(day_start_ts: int) -> str:
     return datetime.fromtimestamp(day_start_ts / 1000, tz=timezone.utc).date().isoformat()
+
+
+def _runtime_dir(config: Any, memory_store: MemoryStore | None) -> Path:
+    """Directory for lock files.
+
+    An explicitly configured ``MEMEX_DATA_DIR`` always wins (that is the
+    canonical ``<data_dir>``); otherwise, when stores are injected (tests,
+    library use), the owning ``memory.db`` folder keeps locks isolated.
+    """
+    if (os.environ.get("MEMEX_DATA_DIR") or "").strip():
+        return Path(config.data_dir)
+    db_path = getattr(memory_store, "db_path", None)
+    if db_path is not None:
+        text = str(db_path)
+        if text and text != ":memory:":
+            return Path(db_path).parent
+    return Path(config.data_dir)
+
+
+@contextmanager
+def _digest_lock(
+    runtime_dir: Path,
+    name: str,
+    enabled: bool = True,
+    timeout: float = LOCK_TIMEOUT_SEC,
+) -> Iterator[bool]:
+    """Best-effort non-blocking file lock guarding one digest tier.
+
+    Yields ``True`` when the lock was acquired (or locking is disabled) and
+    ``False`` when another process holds it.  Uses ``fcntl.flock`` so the
+    hourly LaunchAgent and a manual run never overlap.
+    """
+    if not enabled or fcntl is None:
+        yield True
+        return
+
+    fd: int | None = None
+    try:
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        path = runtime_dir / f"{name}.lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(LOCK_POLL_SEC)
+        yield True
+    finally:
+        if fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:  # pragma: no cover - defensive
+                pass
+            try:
+                os.close(fd)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+
+def _aggregate_compression(raw_chars: int, compacted_chars: int) -> float:
+    if raw_chars <= 0:
+        return 0.0
+    return round(max(0.0, min(1.0, 1.0 - compacted_chars / raw_chars)), 4)
+
+
+def _router_has_profiles(router: Any, tier: Literal["l1", "l2"]) -> bool:
+    """Return whether *router* exposes usable profiles for *tier*.
+
+    Real :class:`ModelRouter` instances answer precisely; minimal injected
+    routers without ``available_profiles`` are assumed usable so tests and
+    library callers can stub just ``complete_json``.
+    """
+    checker = getattr(router, "available_profiles", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(checker(tier))
+    except Exception:  # pragma: no cover - defensive
+        return True
 
 
 class DigestWorker:
@@ -497,15 +842,57 @@ class DigestWorker:
         cursor_name: str = DEFAULT_CURSOR_NAME,
         chunk_gap_ms: int = DEFAULT_CHUNK_GAP_MS,
         project_switch_gap_ms: int = DEFAULT_PROJECT_SWITCH_GAP_MS,
+        compactor: Compactor | None = None,
+        router: ModelRouter | None = None,
+        privacy_filter: PrivacyFilter | None = None,
+        digestion_config: DigestionConfig | None = None,
+        lock_timeout: float = LOCK_TIMEOUT_SEC,
     ) -> None:
         config = load_config()
+        self.config = config
         self.raw = raw_store or RawStore(config.raw_db_path)
         self.memory = memory_store or MemoryStore(config.memory_db_path)
-        self.summarizer = summarizer or build_summarizer()
+        self.runtime_dir = _runtime_dir(config, self.memory)
+        self.user_config = load_user_config(config.config_path)
+        self.digestion = digestion_config or load_digestion_config(self.user_config)
+        self.privacy = privacy_filter or PrivacyFilter(
+            PrivacyConfig.from_dict(self.user_config.get("privacy"))
+        )
+
+        if compactor is not None:
+            self.compactor = compactor
+        else:
+            raw_compaction = self.user_config.get("compaction")
+            compaction_data = (
+                dict(raw_compaction) if isinstance(raw_compaction, Mapping) else {}
+            )
+            compaction_data.setdefault("max_token_budget", self.digestion.max_token_budget)
+            self.compactor = Compactor(
+                self.privacy, CompactionConfig.from_dict(compaction_data)
+            )
+
         self.fallback = HeuristicSummarizer()
+        llm_config = load_llm_config(self.user_config)
+        self.router = router if router is not None else ModelRouter(llm_config)
+
+        if summarizer is not None:
+            self.summarizer = summarizer
+        elif (os.environ.get(ENV_SUMMARIZER) or "").strip().lower() == "heuristic":
+            self.summarizer = HeuristicSummarizer()
+        elif self.router is not None and _router_has_profiles(self.router, "l1"):
+            self.summarizer = RouterSummarizer(self.router, fallback=self.fallback)
+        else:
+            self.summarizer = build_summarizer()
+
         self.cursor_name = cursor_name
         self.chunk_gap_ms = chunk_gap_ms
         self.project_switch_gap_ms = project_switch_gap_ms
+        self.max_chunk_ms = max(0, int(self.digestion.max_chunk_minutes)) * 60 * 1000
+        self.lock_timeout = max(0.0, float(lock_timeout))
+
+    @property
+    def _summarizer_name(self) -> str:
+        return getattr(self.summarizer, "name", type(self.summarizer).__name__)
 
     # ------------------------------------------------------------------ run
     def run(
@@ -513,31 +900,142 @@ class DigestWorker:
         dry_run: bool = False,
         limit: int = DEFAULT_SCAN_LIMIT,
         max_chunks: int | None = None,
+        settle_minutes: int | None = None,
+        profile_override: str | None = None,
+        now_ts: int | None = None,
     ) -> DigestResult:
+        started_ts = now_ms()
         cursor_before = self.memory.get_cursor(self.cursor_name)
-        raw_events = self.raw.get_events_after(cursor_before, limit=limit)
-        if not raw_events:
-            return DigestResult(
-                dry_run=dry_run,
-                cursor_before=cursor_before,
-                cursor_after=cursor_before,
-                events_scanned=0,
-                chunks=0,
-                sessions_created=0,
-                patterns_written=0,
-                summarizer=getattr(self.summarizer, "name", type(self.summarizer).__name__),
+
+        with _digest_lock(
+            self.runtime_dir,
+            "digest_l1",
+            enabled=not dry_run,
+            timeout=self.lock_timeout,
+        ) as acquired:
+            if not acquired:
+                result = DigestResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                    events_scanned=0,
+                    chunks=0,
+                    sessions_created=0,
+                    patterns_written=0,
+                    summarizer=self._summarizer_name,
+                    status="locked",
+                    error="another L1 digest is already running",
+                )
+                if not dry_run:
+                    self._record_run(started_ts, result)
+                return result
+
+            raw_events = self.raw.get_events_after(cursor_before, limit=limit)
+            if not raw_events:
+                result = DigestResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                    events_scanned=0,
+                    chunks=0,
+                    sessions_created=0,
+                    patterns_written=0,
+                    summarizer=self._summarizer_name,
+                )
+                if not dry_run:
+                    self._record_run(started_ts, result)
+                return result
+
+            chunks = group_events(
+                raw_events,
+                self.chunk_gap_ms,
+                self.project_switch_gap_ms,
+                self.max_chunk_ms,
             )
 
-        chunks = group_events(raw_events, self.chunk_gap_ms, self.project_switch_gap_ms)
-        if max_chunks is not None:
-            chunks = chunks[: max(0, int(max_chunks))]
-        processed_events = [event for chunk in chunks for event in chunk.events]
+            settle = (
+                self.digestion.settle_minutes
+                if settle_minutes is None
+                else max(0, int(settle_minutes))
+            )
+            current_ts = now_ms() if now_ts is None else int(now_ts)
+            settle_cutoff = current_ts - settle * 60_000
+
+            settled: list[Chunk] = []
+            unsettled_chunks = 0
+            for chunk in chunks:
+                if unsettled_chunks or chunk.end_ts > settle_cutoff:
+                    unsettled_chunks += 1
+                    continue
+                settled.append(chunk)
+
+            if max_chunks is not None:
+                settled = settled[: max(0, int(max_chunks))]
+
+            result = self._process_chunks(
+                dry_run=dry_run,
+                raw_events=raw_events,
+                settled=settled,
+                unsettled_chunks=unsettled_chunks,
+                profile_override=profile_override,
+            )
+            if not dry_run:
+                self._record_run(started_ts, result)
+            return result
+
+    # ------------------------------------------------------------- pipeline
+    def _process_chunks(
+        self,
+        *,
+        dry_run: bool,
+        raw_events: Sequence[Mapping[str, Any]],
+        settled: Sequence[Chunk],
+        unsettled_chunks: int,
+        profile_override: str | None,
+    ) -> DigestResult:
+        cursor_before = self.memory.get_cursor(self.cursor_name)
 
         summaries: list[ChunkSummary] = []
         sessions_created = 0
-        for chunk in chunks:
-            summary = self._summarize(chunk)
+        skipped_empty_chunks = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        raw_chars = 0
+        compacted_chars = 0
+        models: list[str] = []
+        compaction: list[dict[str, Any]] = []
+
+        for chunk in settled:
+            compacted = self._compact(chunk)
+            stats = compacted.stats
+            raw_chars += int(stats.raw_chars)
+            compacted_chars += int(stats.compacted_chars)
+            compaction.append(
+                {
+                    "start_ts": chunk.start_ts,
+                    "end_ts": chunk.end_ts,
+                    "project": compacted.project or chunk.project,
+                    "has_signal": compacted.has_signal,
+                    "stats": stats.to_dict(),
+                    "prompt_preview": compacted.prompt_text[:1200],
+                }
+            )
+
+            if not compacted.has_signal:
+                # Pure noise: never spend tokens, but consume the events.
+                skipped_empty_chunks += 1
+                continue
+
+            summary, response = self._summarize(
+                chunk, compacted=compacted, profile_override=profile_override
+            )
             summaries.append(summary)
+            if response is not None:
+                prompt_tokens += int(response.usage.prompt_tokens)
+                completion_tokens += int(response.usage.completion_tokens)
+                if response.model:
+                    models.append(response.model)
+
             if dry_run:
                 continue
             self.memory.insert_session(
@@ -545,7 +1043,7 @@ class DigestWorker:
                 end_ts=chunk.end_ts,
                 title=summary.title,
                 summary=summary.summary,
-                project=summary.project or chunk.project,
+                project=summary.project or compacted.project or chunk.project,
                 people=summary.people,
                 decisions=summary.decisions,
                 open_questions=summary.open_questions,
@@ -554,7 +1052,8 @@ class DigestWorker:
             )
             sessions_created += 1
 
-        patterns = self._build_patterns(processed_events, chunks)
+        processed_events = [event for chunk in settled for event in chunk.events]
+        patterns = self._build_patterns(processed_events, settled)
         patterns_written = 0
         if not dry_run:
             for pattern in patterns:
@@ -567,6 +1066,8 @@ class DigestWorker:
                 )
                 patterns_written += 1
             if processed_events:
+                # Only ever advance over chunks we fully processed; held-back
+                # (unsettled) chunks and their events stay for the next run.
                 self.memory.set_cursor(self.cursor_name, processed_events[-1].id)
 
         cursor_after = (
@@ -577,21 +1078,111 @@ class DigestWorker:
             cursor_before=cursor_before,
             cursor_after=cursor_after,
             events_scanned=len(raw_events),
-            chunks=len(chunks),
+            chunks=len(settled),
             sessions_created=sessions_created,
             patterns_written=patterns_written,
             summaries=[summary.to_dict() for summary in summaries],
             patterns=patterns,
-            summarizer=getattr(self.summarizer, "name", type(self.summarizer).__name__),
+            summarizer=self._summarizer_name,
+            unsettled_chunks=unsettled_chunks,
+            skipped_empty_chunks=skipped_empty_chunks,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            model_used=", ".join(dict.fromkeys(models)),
+            raw_chars=raw_chars,
+            compacted_chars=compacted_chars,
+            compression_ratio=_aggregate_compression(raw_chars, compacted_chars),
+            compaction=compaction,
         )
 
     # ------------------------------------------------------------ internals
-    def _summarize(self, chunk: Chunk) -> ChunkSummary:
+    def _compact(self, chunk: Chunk) -> CompactedChunk:
+        events = [_raw_event_dict(event) for event in chunk.events]
+        spans = self._spans_for(chunk.start_ts, chunk.end_ts)
         try:
-            return self.summarizer.summarize(chunk)
+            return self.compactor.compact_chunk(events, spans, project=chunk.project)
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"compaction failed ({exc}); falling back to raw prompt")
+            return CompactedChunk(
+                start_ts=chunk.start_ts,
+                end_ts=chunk.end_ts,
+                project=chunk.project,
+                prompt_text="\n".join(_event_prompt_lines(chunk)),
+                source_event_ids=chunk.event_ids,
+                has_signal=bool(chunk.events),
+            )
+
+    def _spans_for(self, start_ts: int, end_ts: int) -> list[dict[str, Any]]:
+        """Fetch activity spans overlapping the chunk window."""
+        get_spans = getattr(self.raw, "get_spans", None)
+        if callable(get_spans):
+            try:
+                return list(get_spans(start_ts, end_ts))
+            except TypeError:
+                try:
+                    return list(get_spans(start_ts=start_ts, end_ts=end_ts))
+                except Exception:  # pragma: no cover - defensive
+                    return []
+            except Exception:  # pragma: no cover - defensive
+                return []
+        try:
+            timeline = self.raw.get_timeline(start_ts, end_ts, limit=DEFAULT_SPAN_LIMIT)
+        except Exception:  # pragma: no cover - defensive
+            return []
+        if isinstance(timeline, Mapping):
+            return list(timeline.get("spans") or [])
+        return list(timeline or [])
+
+    def _summarize(
+        self,
+        chunk: Chunk,
+        compacted: CompactedChunk | None = None,
+        profile_override: str | None = None,
+    ) -> tuple[ChunkSummary, LLMResponse | None]:
+        if isinstance(self.summarizer, RouterSummarizer):
+            try:
+                if compacted is None:
+                    compacted = self._compact(chunk)
+                return self.summarizer.summarize_compacted(
+                    compacted, chunk, profile_override
+                )
+            except Exception as exc:
+                warnings.warn(f"router summarizer failed ({exc}); using heuristic fallback")
+                return self.fallback.summarize(chunk), None
+
+        try:
+            return self.summarizer.summarize(chunk), None
         except Exception as exc:
             warnings.warn(f"summarizer failed ({exc}); using heuristic fallback")
-            return self.fallback.summarize(chunk)
+            return self.fallback.summarize(chunk), None
+
+    def _record_run(
+        self,
+        started_ts: int,
+        result: DigestResult,
+        *,
+        status: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        try:
+            self.memory.record_digest_run(
+                run_type="l1",
+                started_ts=started_ts,
+                finished_ts=now_ms(),
+                model=result.model_used,
+                raw_events=result.events_scanned,
+                raw_chars=result.raw_chars,
+                compacted_chars=result.compacted_chars,
+                compression_ratio=result.compression_ratio,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                sessions_created=result.sessions_created,
+                memories_affected=0,
+                status=status or result.status,
+                error=error if error is not None else result.error,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"failed to record L1 digest run ({exc})")
 
     def _build_patterns(
         self, events: Sequence[RawEvent], chunks: Sequence[Chunk]
@@ -634,3 +1225,263 @@ class DigestWorker:
                 }
             )
         return patterns
+
+
+# --------------------------------------------------------------- L2 helpers
+def _clip_text(value: Any, limit: int) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _session_prompt_item(session: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": session.get("id"),
+        "start_ts": session.get("start_ts"),
+        "end_ts": session.get("end_ts"),
+        "title": _clip_text(session.get("title"), 300),
+        "summary": _clip_text(session.get("summary"), 1500),
+        "project": str(session.get("project") or ""),
+        "people": list(session.get("people") or []),
+        "decisions": [_clip_text(item, 240) for item in (session.get("decisions") or [])][:10],
+        "open_questions": [
+            _clip_text(item, 240) for item in (session.get("open_questions") or [])
+        ][:10],
+    }
+
+
+def _memory_prompt_item(memory: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "category": str(memory.get("category") or ""),
+        "key": str(memory.get("key") or ""),
+        "content": _clip_text(memory.get("content"), 1200),
+        "confidence": memory.get("confidence"),
+    }
+
+
+class ConsolidationWorker:
+    """L2 daily consolidation: sessions + memories -> durable memories."""
+
+    name = "consolidation"
+
+    SYSTEM_PROMPT = (
+        "You are Memex, a long-term personal memory consolidator. You receive "
+        "newly digested sessions and the user's existing active memories. "
+        "Extract durable facts and update the memory graph. Return a single "
+        "JSON object with exactly these keys:\n"
+        '{"memory_operations": [{"op": "add" | "update" | "deprecate", '
+        '"category": "project" | "decision" | "person" | "preference" | "habit" '
+        '| "open_question", "key": "stable short key", "content": "concise '
+        'content", "confidence": 0.0-1.0}], '
+        '"daily_digest": {"title": "...", "summary": "...", '
+        '"highlights": ["..."], "open_questions": ["..."]}}\n'
+        "Rules: use add for new durable facts, update to refine an existing "
+        "memory with the same category+key, and deprecate when a memory is "
+        "contradicted or obsolete. Keep each key short and stable. Preserve "
+        "the user's language (Chinese or English) exactly as seen. Return JSON "
+        "only, with no prose or code fences."
+    )
+
+    def __init__(
+        self,
+        raw_store: RawStore | None = None,
+        memory_store: MemoryStore | None = None,
+        router: ModelRouter | None = None,
+        cursor_name: str = DEFAULT_L2_CURSOR_NAME,
+        lock_timeout: float = LOCK_TIMEOUT_SEC,
+    ) -> None:
+        config = load_config()
+        self.config = config
+        self.raw = raw_store or RawStore(config.raw_db_path)
+        self.memory = memory_store or MemoryStore(config.memory_db_path)
+        self.runtime_dir = _runtime_dir(config, self.memory)
+        self.user_config = load_user_config(config.config_path)
+        self.privacy = PrivacyFilter(
+            PrivacyConfig.from_dict(self.user_config.get("privacy"))
+        )
+        llm_config = load_llm_config(self.user_config)
+        self.router = router if router is not None else ModelRouter(llm_config)
+        self.cursor_name = cursor_name
+        self.lock_timeout = max(0.0, float(lock_timeout))
+
+    # ------------------------------------------------------------------ run
+    def run(
+        self,
+        dry_run: bool = False,
+        limit: int = DEFAULT_L2_LIMIT,
+        profile_override: str | None = None,
+    ) -> ConsolidationResult:
+        started_ts = now_ms()
+        cursor_before = self.memory.get_cursor(self.cursor_name)
+
+        with _digest_lock(
+            self.runtime_dir,
+            "digest_l2",
+            enabled=not dry_run,
+            timeout=self.lock_timeout,
+        ) as acquired:
+            if not acquired:
+                return ConsolidationResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                    status="locked",
+                    error="another L2 consolidation is already running",
+                )
+
+            sessions = self.memory.get_sessions_after(cursor_before, limit=limit)
+            if not sessions:
+                return ConsolidationResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                )
+
+            if profile_override is None and not _router_has_profiles(self.router, "l2"):
+                result = ConsolidationResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                    sessions_processed=len(sessions),
+                    status="skipped_no_llm",
+                    error="no L2 LLM profile is configured",
+                )
+                if not dry_run:
+                    self._record_run(started_ts, sessions, result)
+                return result
+
+            memories = self.memory.list_active_memories(
+                limit=DEFAULT_ACTIVE_MEMORY_LIMIT
+            )
+            user_prompt = json.dumps(
+                {
+                    "new_sessions": [
+                        _session_prompt_item(session) for session in sessions
+                    ],
+                    "active_memories": [
+                        _memory_prompt_item(memory) for memory in memories
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+            try:
+                response = self.router.complete_json(
+                    tier="l2",
+                    system_prompt=self.SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    profile_override=profile_override,
+                )
+            except Exception as exc:
+                result = ConsolidationResult(
+                    dry_run=dry_run,
+                    cursor_before=cursor_before,
+                    cursor_after=cursor_before,
+                    sessions_processed=len(sessions),
+                    status="error",
+                    error=str(exc) or exc.__class__.__name__,
+                )
+                if not dry_run:
+                    self._record_run(started_ts, sessions, result)
+                return result
+
+            parsed = response.parsed_json if isinstance(response.parsed_json, Mapping) else {}
+            raw_ops = parsed.get("memory_operations")
+            operations = (
+                [dict(item) for item in raw_ops if isinstance(item, Mapping)]
+                if isinstance(raw_ops, (list, tuple))
+                else []
+            )
+            raw_digest = parsed.get("daily_digest")
+            daily_digest = dict(raw_digest) if isinstance(raw_digest, Mapping) else {}
+            session_ids = [int(session["id"]) for session in sessions]
+            last_session_id = session_ids[-1]
+            period_start = min(int(session["start_ts"]) for session in sessions)
+            period_end = max(int(session["end_ts"]) for session in sessions)
+
+            result = ConsolidationResult(
+                dry_run=dry_run,
+                cursor_before=cursor_before,
+                cursor_after=cursor_before if dry_run else last_session_id,
+                sessions_processed=len(sessions),
+                prompt_tokens=int(response.usage.prompt_tokens),
+                completion_tokens=int(response.usage.completion_tokens),
+                model_used=response.model,
+                memory_operations=operations,
+                daily_digest=daily_digest,
+            )
+
+            if dry_run:
+                return result
+
+            try:
+                counts = self.memory.apply_memory_operations(operations, session_ids)
+                result.memories_added = int(counts.get("added", 0))
+                result.memories_updated = int(counts.get("updated", 0))
+                result.memories_deprecated = int(counts.get("deprecated", 0))
+                result.memories_skipped = int(counts.get("skipped", 0))
+
+                if daily_digest:
+                    label = str(daily_digest.get("title") or "").strip()
+                    if not label:
+                        label = (
+                            datetime.fromtimestamp(period_start / 1000)
+                            .date()
+                            .isoformat()
+                            + " daily digest"
+                        )
+                    metrics = dict(daily_digest)
+                    metrics["session_ids"] = session_ids
+                    metrics["session_count"] = len(session_ids)
+                    self.memory.replace_pattern(
+                        period_start_ts=period_start,
+                        period_end_ts=period_end,
+                        pattern_type=DAILY_DIGEST_PATTERN_TYPE,
+                        label=_clip_text(label, 200),
+                        metrics=metrics,
+                    )
+                    result.patterns_written = 1
+
+                self.memory.set_cursor(self.cursor_name, last_session_id)
+            except Exception as exc:  # pragma: no cover - defensive
+                result.cursor_after = cursor_before
+                result.status = "error"
+                result.error = str(exc) or exc.__class__.__name__
+                self._record_run(started_ts, sessions, result)
+                return result
+
+            self._record_run(started_ts, sessions, result)
+            return result
+
+    # ------------------------------------------------------------ internals
+    def _record_run(
+        self,
+        started_ts: int,
+        sessions: Sequence[Mapping[str, Any]],
+        result: ConsolidationResult,
+    ) -> None:
+        try:
+            self.memory.record_digest_run(
+                run_type="l2",
+                started_ts=started_ts,
+                finished_ts=now_ms(),
+                model=result.model_used,
+                raw_events=len(sessions),
+                raw_chars=0,
+                compacted_chars=0,
+                compression_ratio=0.0,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                sessions_created=0,
+                memories_affected=(
+                    result.memories_added
+                    + result.memories_updated
+                    + result.memories_deprecated
+                ),
+                status=result.status,
+                error=result.error,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"failed to record L2 digest run ({exc})")

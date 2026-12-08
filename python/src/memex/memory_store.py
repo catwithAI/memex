@@ -7,10 +7,11 @@ Tables mirror ``docs/design.md`` exactly.  FTS5 indexes are added on top of
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping, Sequence
 
 from .config import load_config
 from .util import (
@@ -26,7 +27,12 @@ from .util import (
 DEFAULT_SEARCH_LIMIT = 20
 DEFAULT_LIST_LIMIT = 50
 
-SCHEMA = """
+# CJK-friendly substring detection (Han, Hiragana/Katakana, Hangul).
+_CJK_RE = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
+)
+
+BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursors (
     name TEXT PRIMARY KEY,
     last_event_id INTEGER,
@@ -68,12 +74,32 @@ CREATE TABLE IF NOT EXISTS patterns (
     created_ts INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS digest_runs (
+    id INTEGER PRIMARY KEY,
+    run_type TEXT NOT NULL,
+    started_ts INTEGER NOT NULL,
+    finished_ts INTEGER NOT NULL,
+    model TEXT,
+    raw_events INTEGER NOT NULL DEFAULT 0,
+    raw_chars INTEGER NOT NULL DEFAULT 0,
+    compacted_chars INTEGER NOT NULL DEFAULT 0,
+    compression_ratio REAL NOT NULL DEFAULT 0.0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    sessions_created INTEGER NOT NULL DEFAULT 0,
+    memories_affected INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error TEXT DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_start_ts ON sessions(start_ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
 CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
 CREATE INDEX IF NOT EXISTS idx_memories_category_key ON memories(category, key);
 CREATE INDEX IF NOT EXISTS idx_patterns_type_period
     ON patterns(pattern_type, period_start_ts, period_end_ts);
+CREATE INDEX IF NOT EXISTS idx_digest_runs_type_started
+    ON digest_runs(run_type, started_ts);
 
 -- Full-text index over derived sessions.
 CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
@@ -130,6 +156,82 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
 END;
 """
 
+# Substring index for CJK (and short ASCII) queries.  The default unicode61
+# tokenizer treats a whole run of Han characters as one token, so "飞书" does
+# not match "飞书会议"; trigram fixes that.  If the SQLite build lacks the
+# tokenizer the store silently falls back to unicode61 + LIKE.
+TRIGRAM_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts_trigram USING fts5(
+    title,
+    summary,
+    project,
+    content='sessions',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_ai AFTER INSERT ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_ad AFTER DELETE ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_au AFTER UPDATE ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+    INSERT INTO sessions_fts_trigram(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_trigram USING fts5(
+    category,
+    key,
+    content,
+    content='memories',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts_trigram(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+    INSERT INTO memories_fts_trigram(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
+"""
+
+SCHEMA = BASE_SCHEMA + "\n" + TRIGRAM_SCHEMA
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _trigram_phrase(query: str) -> str | None:
+    """Build an FTS5 phrase for the trigram index, or ``None`` if too short.
+
+    The trigram tokenizer needs at least three characters; two-character CJK
+    words (``飞书``, ``报销``) are served by the ``LIKE`` fallback instead.
+    """
+    text = (query or "").strip()
+    if len(text) < 3:
+        return None
+    return '"' + text.replace('"', '""') + '"'
+
 
 class MemoryStore:
     """SQLite-backed derived memory, safe for a single long-lived writer."""
@@ -154,19 +256,58 @@ class MemoryStore:
 
     def _ensure_schema(self) -> None:
         with self._lock:
-            found = self._conn.execute(
-                """
-                SELECT name FROM sqlite_master
-                WHERE type = 'table' AND name IN ('sessions_fts', 'memories_fts')
-                """
-            ).fetchall()
-            had_fts = len(found) == 2
-            self._conn.executescript(SCHEMA)
+            tables = self._table_names()
+            had_fts = {"sessions_fts", "memories_fts"} <= tables
+            had_trigram = {"sessions_fts_trigram", "memories_fts_trigram"} <= tables
+            trigram_ok = self._supports_trigram()
+            self._conn.executescript(SCHEMA if trigram_ok else BASE_SCHEMA)
             if not had_fts:
                 # Index any rows that predate the FTS tables.
                 self._conn.execute("INSERT INTO sessions_fts(sessions_fts) VALUES ('rebuild')")
                 self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+            if trigram_ok and not had_trigram:
+                # Migration: index rows written before the trigram tables.
+                self._conn.execute(
+                    "INSERT INTO sessions_fts_trigram(sessions_fts_trigram) VALUES ('rebuild')"
+                )
+                self._conn.execute(
+                    "INSERT INTO memories_fts_trigram(memories_fts_trigram) VALUES ('rebuild')"
+                )
             self._conn.commit()
+
+    def _table_names(self) -> set[str]:
+        try:
+            rows = self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        except sqlite3.DatabaseError:
+            return set()
+        return {str(row[0]) for row in rows}
+
+    def _supports_trigram(self) -> bool:
+        """Probe the SQLite build for the FTS5 trigram tokenizer."""
+        try:
+            enabled = self._conn.execute(
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')"
+            ).fetchone()
+            if enabled is not None and not int(enabled[0]):
+                return False
+        except sqlite3.DatabaseError:
+            pass
+        try:
+            self._conn.execute(
+                "CREATE VIRTUAL TABLE temp.memex_trigram_probe USING fts5(x, tokenize='trigram')"
+            )
+        except sqlite3.OperationalError:
+            return False
+        try:
+            self._conn.execute("DROP TABLE temp.memex_trigram_probe")
+        except sqlite3.DatabaseError:  # pragma: no cover - defensive
+            pass
+        return True
+
+    def _has_trigram_tables(self) -> bool:
+        return {"sessions_fts_trigram", "memories_fts_trigram"} <= self._table_names()
 
     def close(self) -> None:
         with self._lock:
@@ -274,6 +415,12 @@ class MemoryStore:
         end_ts: int | None = None,
         project: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Search sessions by full text and optional time/project filters.
+
+        CJK substring queries and short ASCII fragments first try the trigram
+        FTS index, then fall back to ``LIKE`` when it is unavailable or yields
+        nothing.
+        """
         query = (query or "").strip()
         if not query:
             return []
@@ -292,6 +439,7 @@ class MemoryStore:
         filters = " AND " + " AND ".join(clauses) if clauses else ""
 
         with self._lock:
+            rows: list[sqlite3.Row] = []
             match = sanitize_fts_query(query)
             if match:
                 try:
@@ -307,9 +455,28 @@ class MemoryStore:
                     ).fetchall()
                     if rows:
                         return [self._session_from_row(row) for row in rows]
-                    # Zero FTS hits (e.g. CJK substring): retry with LIKE.
+                    # Zero FTS hits (e.g. CJK substring): try trigram then LIKE.
                 except sqlite3.DatabaseError:
-                    pass
+                    rows = []
+
+            phrase = _trigram_phrase(query)
+            if phrase and (_has_cjk(query) or len(query) >= 3) and self._has_trigram_tables():
+                try:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT s.* FROM sessions_fts_trigram
+                        JOIN sessions AS s ON s.id = sessions_fts_trigram.rowid
+                        WHERE sessions_fts_trigram MATCH ?{filters}
+                        ORDER BY bm25(sessions_fts_trigram) ASC, s.start_ts DESC
+                        LIMIT ?
+                        """,
+                        (phrase, *params, limit),
+                    ).fetchall()
+                    if rows:
+                        return [self._session_from_row(row) for row in rows]
+                except sqlite3.DatabaseError:
+                    rows = []
+
             try:
                 pattern = like_pattern(query)
                 rows = self._conn.execute(
@@ -422,18 +589,37 @@ class MemoryStore:
         query: str,
         category: str | None = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
+        project: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
     ) -> list[dict[str, Any]]:
+        """Search long-term memories by full text with optional filters.
+
+        ``start_ts``/``end_ts`` bound ``updated_ts``; ``project`` matches the
+        memory's key or category so project-scoped facts can be isolated.
+        """
         query = (query or "").strip()
         if not query:
             return []
         limit = max(1, int(limit))
-        filters = ""
+        clauses: list[str] = []
         params: list[Any] = []
         if category:
-            filters = " AND m.category = ?"
+            clauses.append("m.category = ?")
             params.append(category)
+        if project:
+            clauses.append("(m.category = ? OR m.key = ?)")
+            params.extend([project, project])
+        if start_ts is not None:
+            clauses.append("m.updated_ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("m.updated_ts <= ?")
+            params.append(int(end_ts))
+        filters = " AND " + " AND ".join(clauses) if clauses else ""
 
         with self._lock:
+            rows: list[sqlite3.Row] = []
             match = sanitize_fts_query(query)
             if match:
                 try:
@@ -449,12 +635,30 @@ class MemoryStore:
                     ).fetchall()
                     if rows:
                         return [self._memory_from_row(row) for row in rows]
-                    # Zero FTS hits (e.g. CJK substring): retry with LIKE.
+                    # Zero FTS hits (e.g. CJK substring): try trigram then LIKE.
                 except sqlite3.DatabaseError:
-                    pass
+                    rows = []
+
+            phrase = _trigram_phrase(query)
+            if phrase and (_has_cjk(query) or len(query) >= 3) and self._has_trigram_tables():
+                try:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT m.* FROM memories_fts_trigram
+                        JOIN memories AS m ON m.id = memories_fts_trigram.rowid
+                        WHERE memories_fts_trigram MATCH ?{filters}
+                        ORDER BY bm25(memories_fts_trigram) ASC, m.updated_ts DESC
+                        LIMIT ?
+                        """,
+                        (phrase, *params, limit),
+                    ).fetchall()
+                    if rows:
+                        return [self._memory_from_row(row) for row in rows]
+                except sqlite3.DatabaseError:
+                    rows = []
+
             try:
                 pattern = like_pattern(query)
-                category_filter = " AND m.category = ?" if category else ""
                 rows = self._conn.execute(
                     f"""
                     SELECT m.* FROM memories AS m
@@ -462,7 +666,7 @@ class MemoryStore:
                         m.content LIKE ? ESCAPE '\\'
                         OR m.key LIKE ? ESCAPE '\\'
                         OR m.category LIKE ? ESCAPE '\\'
-                    ){category_filter}
+                    ){filters}
                     ORDER BY m.updated_ts DESC, m.id DESC
                     LIMIT ?
                     """,
@@ -471,6 +675,254 @@ class MemoryStore:
             except sqlite3.DatabaseError:
                 return []
         return [self._memory_from_row(row) for row in rows]
+
+    # --------------------------------------------------------- L2 helpers
+    def get_sessions_after(
+        self, last_session_id: int, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Return sessions with ``id > last_session_id`` in ascending id order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (int(last_session_id), max(1, int(limit))),
+            ).fetchall()
+        return [self._session_from_row(row) for row in rows]
+
+    def list_active_memories(
+        self,
+        categories: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List non-deprecated memories (``confidence > 0``)."""
+        clauses = ["confidence > 0"]
+        params: list[Any] = []
+        if categories:
+            names = [str(name) for name in categories if str(name)]
+            if names:
+                placeholders = ", ".join("?" for _ in names)
+                clauses.append(f"category IN ({placeholders})")
+                params.extend(names)
+        sql = (
+            "SELECT * FROM memories WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY updated_ts DESC, id DESC LIMIT ?"
+        )
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._memory_from_row(row) for row in rows]
+
+    def deprecate_memory(self, category: str, key: str, reason: str = "") -> bool:
+        """Soft-delete a memory by setting ``confidence = 0``.
+
+        Returns ``True`` when a row was updated.  ``reason`` is accepted for
+        API symmetry with the L2 prompts but is not persisted separately.
+        """
+        del reason  # reserved for future audit trails
+        category = (category or "general").strip()
+        key = (key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                UPDATE memories
+                SET confidence = 0.0, updated_ts = ?
+                WHERE category = ? AND key = ?
+                """,
+                (now_ms(), category, key),
+            )
+            self._conn.commit()
+            return int(cursor.rowcount or 0) > 0
+
+    def apply_memory_operations(
+        self,
+        ops: Sequence[Mapping[str, Any]],
+        source_session_ids: Sequence[int],
+    ) -> dict[str, int]:
+        """Apply L2 ``add``/``upsert``/``update``/``deprecate`` operations.
+
+        Returns per-outcome counts so the digest run can record how many
+        memories were touched.
+        """
+        counts = {"added": 0, "updated": 0, "deprecated": 0, "skipped": 0}
+        incoming_ids = parse_json_list(as_json_list(source_session_ids))
+
+        for raw_op in ops or ():
+            if not isinstance(raw_op, Mapping):
+                counts["skipped"] += 1
+                continue
+            op_name = str(raw_op.get("op") or raw_op.get("action") or "").strip().lower()
+            category = str(raw_op.get("category") or "general").strip() or "general"
+            key = str(raw_op.get("key") or "").strip()
+            content_raw = raw_op.get("content")
+            content = None if content_raw is None else str(content_raw)
+            confidence_raw = raw_op.get("confidence")
+            confidence: float | None
+            if confidence_raw is None:
+                confidence = None
+            else:
+                try:
+                    confidence = float(confidence_raw)
+                except (TypeError, ValueError):
+                    confidence = None
+
+            if op_name == "deprecate":
+                if key and self.deprecate_memory(category, key):
+                    counts["deprecated"] += 1
+                else:
+                    counts["skipped"] += 1
+                continue
+
+            if op_name not in ("add", "upsert", "update"):
+                counts["skipped"] += 1
+                continue
+
+            if not key:
+                digest = hashlib.sha1(
+                    f"{category}\x00{content or ''}".encode("utf-8")
+                ).hexdigest()
+                key = f"auto-{digest[:16]}"
+
+            timestamp = now_ms()
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT * FROM memories WHERE category = ? AND key = ? ORDER BY id LIMIT 1",
+                    (category, key),
+                ).fetchone()
+
+                if row is not None:
+                    if op_name == "add":
+                        counts["skipped"] += 1
+                        continue
+                    merged = parse_json_list(row["source_session_ids_json"])
+                    for item in incoming_ids:
+                        if item not in merged:
+                            merged.append(item)
+                    new_content = (
+                        content if content is not None else (row["content"] or "")
+                    )
+                    new_confidence = (
+                        confidence
+                        if confidence is not None
+                        else (
+                            float(row["confidence"])
+                            if row["confidence"] is not None
+                            else 0.5
+                        )
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET content = ?, confidence = ?, source_session_ids_json = ?,
+                            updated_ts = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_content,
+                            new_confidence,
+                            dump_json(merged),
+                            timestamp,
+                            int(row["id"]),
+                        ),
+                    )
+                    self._conn.commit()
+                    counts["updated"] += 1
+                    continue
+
+                if op_name == "update":
+                    counts["skipped"] += 1
+                    continue
+
+                self._conn.execute(
+                    """
+                    INSERT INTO memories (
+                        category, key, content, confidence,
+                        source_session_ids_json, created_ts, updated_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        category,
+                        key,
+                        content or "",
+                        0.5 if confidence is None else confidence,
+                        dump_json(incoming_ids),
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                self._conn.commit()
+                counts["added"] += 1
+
+        return counts
+
+    # ---------------------------------------------------------- digest runs
+    def record_digest_run(
+        self,
+        run_type: str,
+        started_ts: int,
+        finished_ts: int,
+        model: str = "",
+        raw_events: int = 0,
+        raw_chars: int = 0,
+        compacted_chars: int = 0,
+        compression_ratio: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        sessions_created: int = 0,
+        memories_affected: int = 0,
+        status: str = "ok",
+        error: str = "",
+    ) -> int:
+        """Persist one L1/L2 digest run and return its row id."""
+        if compression_ratio is None:
+            compression_ratio = (
+                float(compacted_chars) / float(raw_chars) if int(raw_chars) > 0 else 0.0
+            )
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO digest_runs (
+                    run_type, started_ts, finished_ts, model, raw_events,
+                    raw_chars, compacted_chars, compression_ratio,
+                    prompt_tokens, completion_tokens, sessions_created,
+                    memories_affected, status, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(run_type),
+                    int(started_ts),
+                    int(finished_ts),
+                    str(model or ""),
+                    int(raw_events),
+                    int(raw_chars),
+                    int(compacted_chars),
+                    float(compression_ratio),
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    int(sessions_created),
+                    int(memories_affected),
+                    str(status or "ok"),
+                    str(error or ""),
+                ),
+            )
+            self._conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def get_recent_digest_runs(
+        self, limit: int = 10, run_type: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return recent digest runs, newest first, optionally by type."""
+        sql = "SELECT * FROM digest_runs"
+        params: list[Any] = []
+        if run_type:
+            sql += " WHERE run_type = ?"
+            params.append(run_type)
+        sql += " ORDER BY started_ts DESC, id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
 
     # ------------------------------------------------------------- patterns
     def insert_pattern(

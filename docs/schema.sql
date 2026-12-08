@@ -89,3 +89,197 @@ CREATE TABLE IF NOT EXISTS media_frames (
 
 CREATE INDEX IF NOT EXISTS idx_media_ts ON media_frames(ts);
 CREATE INDEX IF NOT EXISTS idx_media_ocr_status ON media_frames(ocr_status);
+
+-- ============================================================================
+-- memory.db schema (Single Writer: Python `memex` cold path)
+-- ============================================================================
+-- Pragmas expected on every connection (same as raw.db):
+--   PRAGMA journal_mode = WAL;
+--   PRAGMA synchronous = NORMAL;
+--   PRAGMA foreign_keys = ON;
+--   PRAGMA busy_timeout = 5000;
+--
+-- Convention: every timestamp column is INTEGER NOT NULL Unix epoch in ms.
+
+-- 4. Incremental cursors for the two-tier digestion pipeline
+CREATE TABLE IF NOT EXISTS cursors (
+    name TEXT PRIMARY KEY,               -- 'events' (L1) | 'l2_sessions' (L2)
+    last_event_id INTEGER NOT NULL DEFAULT 0,
+    updated_ts INTEGER NOT NULL          -- Unix epoch ms
+);
+
+-- 5. L1 session summaries (produced by `memex digest`)
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    start_ts INTEGER NOT NULL,           -- Unix epoch ms
+    end_ts INTEGER NOT NULL,             -- Unix epoch ms
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    people_json TEXT NOT NULL DEFAULT '[]',
+    decisions_json TEXT NOT NULL DEFAULT '[]',
+    open_questions_json TEXT NOT NULL DEFAULT '[]',
+    source_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_ts INTEGER NOT NULL          -- Unix epoch ms
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_start_ts ON sessions(start_ts);
+CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
+
+-- 6. Long-term memories (produced/updated by `memex consolidate`)
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY,
+    category TEXT NOT NULL,              -- 'project' | 'decision' | 'person' | 'preference' | 'habit' | 'open_question'
+    key TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.5,
+    source_session_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_ts INTEGER NOT NULL,         -- Unix epoch ms
+    updated_ts INTEGER NOT NULL          -- Unix epoch ms
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category);
+CREATE INDEX IF NOT EXISTS idx_memories_category_key ON memories(category, key);
+
+-- 7. Behavior / digest patterns (`daily_activity`, `daily_digest`)
+CREATE TABLE IF NOT EXISTS patterns (
+    id INTEGER PRIMARY KEY,
+    period_start_ts INTEGER NOT NULL,    -- Unix epoch ms
+    period_end_ts INTEGER NOT NULL,      -- Unix epoch ms
+    pattern_type TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    created_ts INTEGER NOT NULL          -- Unix epoch ms
+);
+
+CREATE INDEX IF NOT EXISTS idx_patterns_type_period
+    ON patterns(pattern_type, period_start_ts, period_end_ts);
+
+-- 8. Compaction / LLM observability (one row per digest or consolidate run)
+CREATE TABLE IF NOT EXISTS digest_runs (
+    id INTEGER PRIMARY KEY,
+    started_ts INTEGER NOT NULL,         -- Unix epoch ms
+    finished_ts INTEGER NOT NULL,        -- Unix epoch ms
+    tier TEXT NOT NULL,                  -- 'l1' | 'l2'
+    model TEXT NOT NULL DEFAULT '',      -- profile/model that handled the run
+    cursor_before INTEGER NOT NULL,
+    cursor_after INTEGER NOT NULL,
+    events_scanned INTEGER NOT NULL DEFAULT 0,
+    chunks INTEGER NOT NULL DEFAULT 0,
+    raw_chars INTEGER NOT NULL DEFAULT 0,        -- input characters before compaction
+    compacted_chars INTEGER NOT NULL DEFAULT 0,  -- characters actually sent to the LLM
+    compression_ratio REAL NOT NULL DEFAULT 0,   -- compacted_chars / raw_chars
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',   -- 'ok' | 'empty' | 'error'
+    error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_digest_runs_started_ts ON digest_runs(started_ts);
+CREATE INDEX IF NOT EXISTS idx_digest_runs_tier_started ON digest_runs(tier, started_ts);
+
+-- 9. Standard FTS5 indexes over derived sessions/memories
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+    title,
+    summary,
+    project,
+    content='sessions',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
+    INSERT INTO sessions_fts(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_ad AFTER DELETE ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_au AFTER UPDATE ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+    INSERT INTO sessions_fts(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    category,
+    key,
+    content,
+    content='memories',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+    INSERT INTO memories_fts(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
+
+-- 10. CJK-friendly trigram FTS5 indexes (no embeddings yet)
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts_trigram USING fts5(
+    title,
+    summary,
+    project,
+    content='sessions',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_ai AFTER INSERT ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_ad AFTER DELETE ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_au AFTER UPDATE ON sessions BEGIN
+    INSERT INTO sessions_fts_trigram(sessions_fts_trigram, rowid, title, summary, project)
+    VALUES ('delete', old.id, old.title, old.summary, old.project);
+    INSERT INTO sessions_fts_trigram(rowid, title, summary, project)
+    VALUES (new.id, new.title, new.summary, new.project);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_trigram USING fts5(
+    category,
+    key,
+    content,
+    content='memories',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts_trigram(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_fts_trigram_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, category, key, content)
+    VALUES ('delete', old.id, old.category, old.key, old.content);
+    INSERT INTO memories_fts_trigram(rowid, category, key, content)
+    VALUES (new.id, new.category, new.key, new.content);
+END;
