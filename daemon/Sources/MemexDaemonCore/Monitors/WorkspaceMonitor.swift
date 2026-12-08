@@ -3,6 +3,32 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+/// One focus poll, forwarded to optional visual-capture consumers.
+public struct FocusSample: Equatable, Sendable {
+    public var bundleID: String
+    public var appName: String
+    public var pid: pid_t
+    public var windowTitle: String
+    public var idleSeconds: TimeInterval
+    public var isIdle: Bool
+
+    public init(
+        bundleID: String,
+        appName: String,
+        pid: pid_t,
+        windowTitle: String,
+        idleSeconds: TimeInterval,
+        isIdle: Bool
+    ) {
+        self.bundleID = bundleID
+        self.appName = appName
+        self.pid = pid
+        self.windowTitle = windowTitle
+        self.idleSeconds = idleSeconds
+        self.isIdle = isIdle
+    }
+}
+
 /// Observes macOS application focus, window titles and system idle time, and
 /// turns them into `app_focus` events plus coalesced `activity_spans`.
 ///
@@ -17,6 +43,7 @@ public final class WorkspaceMonitor: @unchecked Sendable {
     private let pollInterval: TimeInterval
     private let now: Clock
     private let log: DaemonLog?
+    private let onFocusSample: (@Sendable (FocusSample) -> Void)?
 
     private let queue: DispatchQueue
     private let queueKey = DispatchSpecificKey<Void>()
@@ -33,7 +60,8 @@ public final class WorkspaceMonitor: @unchecked Sendable {
         idleThreshold: TimeInterval = 300,
         pollInterval: TimeInterval = 2.0,
         now: @escaping Clock = { RawEvent.nowMilliseconds() },
-        log: DaemonLog? = nil
+        log: DaemonLog? = nil,
+        onFocusSample: (@Sendable (FocusSample) -> Void)? = nil
     ) {
         self.tracker = tracker
         self.buffer = buffer
@@ -41,6 +69,7 @@ public final class WorkspaceMonitor: @unchecked Sendable {
         self.pollInterval = max(0.25, pollInterval)
         self.now = now
         self.log = log
+        self.onFocusSample = onFocusSample
         self.queue = DispatchQueue(label: "com.memex.daemon.workspace", qos: .utility)
         self.queue.setSpecific(key: queueKey, value: ())
     }
@@ -114,6 +143,17 @@ public final class WorkspaceMonitor: @unchecked Sendable {
         let title = Self.focusedWindowTitle(pid: application.processIdentifier)
         let idleSeconds = Self.systemIdleSeconds()
         let isIdle = idleSeconds >= idleThreshold
+
+        onFocusSample?(
+            FocusSample(
+                bundleID: bundleID,
+                appName: appName,
+                pid: application.processIdentifier,
+                windowTitle: title,
+                idleSeconds: idleSeconds,
+                isIdle: isIdle
+            )
+        )
 
         let identity = SpanTracker.Identity(
             app: bundleID.isEmpty ? appName : bundleID,

@@ -73,6 +73,9 @@ def test_get_behavior_stats_tool(mcp_env) -> None:
 def test_get_status_tool_without_memory_db(mcp_env) -> None:
     status = mcp_server.get_status()
     assert status["raw"]["events"] == 7
+    assert status["raw"]["media_frames"] == 1
+    assert status["raw"]["media_frames_by_status"]["pending"] == 1
+    assert status["raw"]["media_frames_by_status"]["expired"] == 0
     assert status["memory"]["exists"] is False
     assert status["memory"]["sessions"] == 0
     assert status["paths"]["raw_db"].endswith("raw.db")

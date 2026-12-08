@@ -90,8 +90,9 @@ class RawDB:
     def add_media(self, ts: int, app: str = "com.electron.lark", **kwargs: Any) -> int:
         cursor = self.conn.execute(
             """
-            INSERT INTO media_frames (ts, app, window_title, phash, file_path, ocr_text, ocr_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO media_frames (
+                ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(ts),
@@ -101,6 +102,7 @@ class RawDB:
                 kwargs.get("file_path", "/tmp/frame.webp"),
                 kwargs.get("ocr_text", ""),
                 kwargs.get("ocr_status", "pending"),
+                int(kwargs.get("expired", 0)),
             ),
         )
         self.conn.commit()

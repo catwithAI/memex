@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime
 from typing import Any, Sequence
 
@@ -15,6 +17,7 @@ from .util import now_ms
 from .worker import DEFAULT_SCAN_LIMIT, DigestWorker
 
 HOUR_MS = 60 * 60 * 1000
+OCR_FLUSH_TIMEOUT = 5.0
 
 
 def _fmt_ts(ts: int | None) -> str:
@@ -82,7 +85,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  http port     : {config.http_port}")
     print(f"  events        : {status['events']}")
     print(f"  activity spans: {status['spans']}")
-    print(f"  media frames  : {status['media_frames']}")
+    frames = status["media_frames_by_status"]
+    print(
+        f"  media frames  : {status['media_frames']} "
+        f"(pending {frames['pending']}, done {frames['done']}, "
+        f"failed {frames['failed']}, expired {frames['expired']})"
+    )
     print(f"  earliest      : {_fmt_ts(status['earliest_ts'])}")
     print(f"  latest        : {_fmt_ts(status['latest_ts'])}")
     if memory_counts is not None:
@@ -221,6 +229,41 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ocr_flush(args: argparse.Namespace) -> int:
+    """Ask the daemon to OCR any pending media frames right now."""
+    config = load_config()
+    port = args.port if getattr(args, "port", None) is not None else config.http_port
+    if not 0 < int(port) < 65536:
+        print(f"memex ocr-flush: invalid port {port}", file=sys.stderr)
+        return 2
+
+    url = f"http://127.0.0.1:{int(port)}/v1/ocr/flush"
+    request = urllib.request.Request(url, data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=OCR_FLUSH_TIMEOUT) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace").strip()
+        message = f"memex ocr-flush: daemon returned HTTP {exc.code}"
+        print(message + (f": {detail}" if detail else ""), file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError) as exc:
+        print(
+            f"memex ocr-flush: daemon unreachable at {url} "
+            f"({getattr(exc, 'reason', exc)}); is it running?",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        payload = json.loads(body) if body.strip() else {}
+    except json.JSONDecodeError:
+        print(body.strip())
+        return 0
+    _print_json(payload)
+    return 0
+
+
 # ------------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -260,6 +303,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     digest.add_argument("--json", action="store_true", help="emit JSON")
     digest.set_defaults(func=cmd_digest)
+
+    ocr_flush = subparsers.add_parser(
+        "ocr-flush", help="ask the daemon to OCR pending media frames now"
+    )
+    ocr_flush.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="daemon HTTP port (default MEMEX_HTTP_PORT or 41937)",
+    )
+    ocr_flush.set_defaults(func=cmd_ocr_flush)
 
     return parser
 

@@ -61,6 +61,71 @@ public struct StoredSpan: Equatable, Sendable {
     public var inputEvents: Int
 }
 
+/// A visual frame waiting to be inserted into `media_frames`.
+public struct MediaFrameRecord: Equatable, Sendable {
+    /// Unix epoch in milliseconds (matches `events.ts`).
+    public var ts: Int64
+    public var app: String
+    public var windowTitle: String
+    public var phash: String
+    public var filePath: String
+    public var ocrText: String
+    public var ocrStatus: String
+    public var expired: Bool
+
+    public init(
+        ts: Int64,
+        app: String,
+        windowTitle: String = "",
+        phash: String = "",
+        filePath: String = "",
+        ocrText: String = "",
+        ocrStatus: String = "pending",
+        expired: Bool = false
+    ) {
+        self.ts = ts
+        self.app = app
+        self.windowTitle = windowTitle
+        self.phash = phash
+        self.filePath = filePath
+        self.ocrText = ocrText
+        self.ocrStatus = ocrStatus
+        self.expired = expired
+    }
+}
+
+/// A row read back from the `media_frames` table.
+public struct StoredMediaFrame: Equatable, Sendable {
+    public var id: Int64
+    public var ts: Int64
+    public var app: String
+    public var windowTitle: String
+    public var phash: String
+    public var filePath: String
+    public var ocrText: String
+    public var ocrStatus: String
+    public var expired: Bool
+}
+
+/// Aggregate counts for the `media_frames` table.
+public struct MediaFrameStats: Equatable, Sendable {
+    public var total: Int
+    public var pending: Int
+    public var done: Int
+    public var failed: Int
+    public var expired: Int
+
+    public init(total: Int = 0, pending: Int = 0, done: Int = 0, failed: Int = 0, expired: Int = 0) {
+        self.total = total
+        self.pending = pending
+        self.done = done
+        self.failed = failed
+        self.expired = expired
+    }
+
+    public static let zero = MediaFrameStats()
+}
+
 /// Single-writer SQLite store for `<data_dir>/raw.db`.
 ///
 /// All access is serialized through an internal recursive lock, so the store
@@ -171,7 +236,7 @@ public final class SQLiteStore: @unchecked Sendable {
         for event in events {
             sqlite3_reset(statement.handle)
             sqlite3_clear_bindings(statement.handle)
-            try bindText(statement, index: 1, value: String(event.ts))
+            try bindInt64(statement, index: 1, value: event.ts)
             try bindText(statement, index: 2, value: event.source)
             try bindText(statement, index: 3, value: event.eventType)
             try bindText(statement, index: 4, value: event.app)
@@ -205,6 +270,208 @@ public final class SQLiteStore: @unchecked Sendable {
             try bindInt64(statement, index: 9, value: Int64(span.inputEvents))
             try stepDone(statement, on: db)
         }
+    }
+
+    // MARK: - Media frames
+
+    /// Inserts a new visual frame and returns its `media_frames.id`.
+    @discardableResult
+    public func insertMediaFrame(_ frame: MediaFrameRecord) throws -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        INSERT INTO media_frames (ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+
+        try bindInt64(statement, index: 1, value: frame.ts)
+        try bindText(statement, index: 2, value: frame.app)
+        try bindText(statement, index: 3, value: frame.windowTitle)
+        try bindText(statement, index: 4, value: frame.phash)
+        try bindText(statement, index: 5, value: frame.filePath)
+        try bindText(statement, index: 6, value: frame.ocrText)
+        try bindText(statement, index: 7, value: frame.ocrStatus)
+        try bindInt64(statement, index: 8, value: frame.expired ? 1 : 0)
+        try stepDone(statement, on: db)
+
+        return sqlite3_last_insert_rowid(db)
+    }
+
+    /// Completed frames still awaiting OCR, oldest first.
+    public func pendingMediaFrames(limit: Int = 4) throws -> [StoredMediaFrame] {
+        let cappedLimit = max(1, min(limit, 1_000))
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        SELECT id, ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired
+        FROM media_frames
+        WHERE ocr_status = 'pending'
+        ORDER BY id ASC
+        LIMIT ?;
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+        try bindInt64(statement, index: 1, value: Int64(cappedLimit))
+
+        var results: [StoredMediaFrame] = []
+        while true {
+            let rc = sqlite3_step(statement.handle)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw SQLiteError.stepFailed(sql: SQLiteError.summarize(sql), message: lastErrorMessage(on: db))
+            }
+            results.append(readMediaFrameRow(statement.handle))
+        }
+        return results
+    }
+
+    /// Atomically marks a frame done and appends the derived `events` row.
+    ///
+    /// The event is only inserted when the `media_frames` update hits a row, so
+    /// a stale frame id can never create an orphan event.
+    public func completeMediaFrameOCR(
+        id: Int64,
+        ocrText: String,
+        expired: Bool,
+        event: RawEvent?
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        UPDATE media_frames
+        SET ocr_text = ?, ocr_status = 'done', expired = ?
+        WHERE id = ?;
+        """
+        try execute("BEGIN IMMEDIATE;", on: db)
+        do {
+            let statement = try prepare(sql, on: db)
+            defer { sqlite3_finalize(statement.handle) }
+
+            try bindText(statement, index: 1, value: ocrText)
+            try bindInt64(statement, index: 2, value: expired ? 1 : 0)
+            try bindInt64(statement, index: 3, value: id)
+            try stepDone(statement, on: db)
+
+            guard sqlite3_changes(db) > 0 else {
+                throw SQLiteError.stepFailed(
+                    sql: SQLiteError.summarize(sql),
+                    message: "media frame \(id) not found"
+                )
+            }
+
+            if let event {
+                try insertEvents([event], on: db)
+            }
+            try execute("COMMIT;", on: db)
+        } catch {
+            try? execute("ROLLBACK;", on: db)
+            throw error
+        }
+    }
+
+    /// Marks a frame as failed without touching its OCR text.
+    public func markMediaFrameFailed(id: Int64, expired: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        UPDATE media_frames
+        SET ocr_status = 'failed', expired = ?
+        WHERE id = ?;
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+        try bindInt64(statement, index: 1, value: expired ? 1 : 0)
+        try bindInt64(statement, index: 2, value: id)
+        try stepDone(statement, on: db)
+    }
+
+    public func mediaFrameStats() throws -> MediaFrameStats {
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        SELECT COUNT(*),
+               COALESCE(SUM(CASE WHEN ocr_status = 'pending' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN ocr_status = 'done' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN ocr_status = 'failed' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN expired != 0 THEN 1 ELSE 0 END), 0)
+        FROM media_frames;
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+
+        let rc = sqlite3_step(statement.handle)
+        guard rc == SQLITE_ROW else {
+            if rc == SQLITE_DONE { return .zero }
+            throw SQLiteError.stepFailed(sql: SQLiteError.summarize(sql), message: lastErrorMessage(on: db))
+        }
+        return MediaFrameStats(
+            total: Int(sqlite3_column_int64(statement.handle, 0)),
+            pending: Int(sqlite3_column_int64(statement.handle, 1)),
+            done: Int(sqlite3_column_int64(statement.handle, 2)),
+            failed: Int(sqlite3_column_int64(statement.handle, 3)),
+            expired: Int(sqlite3_column_int64(statement.handle, 4))
+        )
+    }
+
+    public func mediaFrame(id: Int64) throws -> StoredMediaFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        SELECT id, ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired
+        FROM media_frames WHERE id = ? LIMIT 1;
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+        try bindInt64(statement, index: 1, value: id)
+
+        let rc = sqlite3_step(statement.handle)
+        if rc == SQLITE_ROW {
+            return readMediaFrameRow(statement.handle)
+        }
+        if rc == SQLITE_DONE {
+            return nil
+        }
+        throw SQLiteError.stepFailed(sql: SQLiteError.summarize(sql), message: lastErrorMessage(on: db))
+    }
+
+    public func recentMediaFrames(limit: Int = 50) throws -> [StoredMediaFrame] {
+        let cappedLimit = max(1, min(limit, 1_000))
+        lock.lock()
+        defer { lock.unlock() }
+        let db = try database()
+
+        let sql = """
+        SELECT id, ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired
+        FROM media_frames ORDER BY id DESC LIMIT ?;
+        """
+        let statement = try prepare(sql, on: db)
+        defer { sqlite3_finalize(statement.handle) }
+        try bindInt64(statement, index: 1, value: Int64(cappedLimit))
+
+        var results: [StoredMediaFrame] = []
+        while true {
+            let rc = sqlite3_step(statement.handle)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw SQLiteError.stepFailed(sql: SQLiteError.summarize(sql), message: lastErrorMessage(on: db))
+            }
+            results.append(readMediaFrameRow(statement.handle))
+        }
+        return results
     }
 
     // MARK: - Reading
@@ -521,6 +788,20 @@ public final class SQLiteStore: @unchecked Sendable {
     private func columnText(_ statement: OpaquePointer, _ index: Int32) -> String {
         guard let text = sqlite3_column_text(statement, index) else { return "" }
         return String(cString: text)
+    }
+
+    private func readMediaFrameRow(_ statement: OpaquePointer) -> StoredMediaFrame {
+        StoredMediaFrame(
+            id: sqlite3_column_int64(statement, 0),
+            ts: sqlite3_column_int64(statement, 1),
+            app: columnText(statement, 2),
+            windowTitle: columnText(statement, 3),
+            phash: columnText(statement, 4),
+            filePath: columnText(statement, 5),
+            ocrText: columnText(statement, 6),
+            ocrStatus: columnText(statement, 7),
+            expired: sqlite3_column_int64(statement, 8) != 0
+        )
     }
 
     private func lastErrorMessage(on db: OpaquePointer?) -> String {

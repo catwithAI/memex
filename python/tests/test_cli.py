@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,20 @@ import pytest
 from memex.cli import build_parser, main
 
 from conftest import BASE_TS
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
 
 
 @pytest.fixture
@@ -38,6 +54,74 @@ def test_status_json(cli_env, capsys) -> None:
     assert payload["events"] == 7
     assert payload["spans"] == 3
     assert payload["memory_db_exists"] is False
+
+
+def test_status_shows_media_frame_breakdown(cli_env, capsys) -> None:
+    cli_env.add_media(BASE_TS + 1000, ocr_status="done")
+    cli_env.add_media(BASE_TS + 2000, ocr_status="failed")
+    cli_env.add_media(BASE_TS + 3000, ocr_status="pending", expired=1)
+
+    assert main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "media frames  : 4 (pending 2, done 1, failed 1, expired 1)" in out
+
+    assert main(["status", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["media_frames"] == 4
+    assert payload["media_frames_by_status"] == {
+        "pending": 2,
+        "done": 1,
+        "failed": 1,
+        "expired": 1,
+    }
+
+
+def test_ocr_flush_posts_to_daemon(cli_env, monkeypatch, capsys) -> None:
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append((request, timeout))
+        return _FakeResponse(b'{"processed": 3}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("MEMEX_HTTP_PORT", "42111")
+
+    assert main(["ocr-flush"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"processed": 3}
+
+    assert len(calls) == 1
+    request, timeout = calls[0]
+    assert request.get_method() == "POST"
+    assert request.full_url == "http://127.0.0.1:42111/v1/ocr/flush"
+    assert timeout == 5.0
+
+
+def test_ocr_flush_port_flag_overrides_env(cli_env, monkeypatch, capsys) -> None:
+    urls = []
+
+    def fake_urlopen(request, timeout=None):
+        urls.append(request.full_url)
+        return _FakeResponse(b'{"processed": 0}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("MEMEX_HTTP_PORT", "42111")
+
+    assert main(["ocr-flush", "--port", "43999"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"processed": 0}
+    assert urls == ["http://127.0.0.1:43999/v1/ocr/flush"]
+
+
+def test_ocr_flush_reports_unreachable_daemon(cli_env, monkeypatch, capsys) -> None:
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert main(["ocr-flush"]) == 1
+    err = capsys.readouterr().err
+    assert "daemon unreachable" in err
+    assert "http://127.0.0.1:41937/v1/ocr/flush" in err
+    assert "connection refused" in err
 
 
 def test_timeline_human_and_json(cli_env, capsys) -> None:

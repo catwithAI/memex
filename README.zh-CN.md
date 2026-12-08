@@ -8,6 +8,7 @@
 
 - **`daemon/`** — 原生 macOS Swift 6 守护进程（`memex-daemon`，零第三方依赖）：
   - 事件驱动监听前台应用、窗口标题（基于辅助功能 API，未授权时自动降级）、空闲状态与剪贴板变更。
+  - 办公/IM 软件（**飞书 / 钉钉 / Slack**，可通过 `~/.memex/config.json` 扩展）事件触发单窗口轻截屏（`ScreenCaptureKit` + 内存 64-bit dHash 去重）+ 插电/空闲时运行的 Apple Vision 本地 OCR（行级增量去重，OCR 完成后自动删图）。
   - 在内存中将连续焦点实时合并为 `activity_spans`。
   - 单写者 SQLite WAL + FTS5（`~/.memex/raw.db`），每 10 秒或每 50 条批量落盘，极低 CPU/IO 开销（稳态 CPU `~0%`，内存 `~15 MB`）。
   - 暴露本地 Unix Domain Socket（`~/.memex/memex.sock`）和回环 HTTP 接口（`127.0.0.1:41937`）供外部采集器推送事件。
@@ -31,7 +32,7 @@ swift build -c release
 
 可选：参考 `daemon/com.memex.daemon.plist.template` 配置为 macOS LaunchAgent 开机后台常驻。
 
-> 提示：在 `系统设置 → 隐私与安全性 → 辅助功能` 中为 `memex-daemon` 二进制授权后，即可同时记录具体窗口标题；未授权时仍可正常记录应用切换、剪贴板、终端与浏览器事件。
+> 提示：在 `系统设置 → 隐私与安全性` 中为 `memex-daemon` 分别授予**辅助功能**（记录窗口标题）与**屏幕录制**（Phase 2 飞书/钉钉/Slack 窗口 OCR）权限即可启用完整采集；未授权时均会自动降级，不影响其他模块运行。
 
 ### 2. 启用 Zsh Hook
 
@@ -56,6 +57,7 @@ uv run memex status
 uv run memex timeline --hours 24
 uv run memex search "关键词"
 uv run memex stats --hours 24
+uv run memex ocr-flush
 uv run memex digest
 ```
 
@@ -81,13 +83,13 @@ uv run memex digest
 ## 运行测试
 
 ```bash
-# Swift 守护进程（86 个测试）
+# Swift 守护进程（139 个测试）
 cd daemon && make test
 
 # Zsh Hook 测试
 ./integrations/zsh/test_zsh_hook.sh
 
-# Python CLI / MCP / Worker（68 个测试）
+# Python CLI / MCP / Worker（75 个测试）
 cd python && uv run pytest -v
 
 # 跨模块端到端集成测试

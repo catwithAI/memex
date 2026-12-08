@@ -8,6 +8,7 @@ A lightweight, IO-friendly, unobtrusive personal activity & memory recorder for 
 
 - **`daemon/`** — Native macOS Swift 6 daemon (`memex-daemon`, zero external dependencies):
   - Tracks active App, window title (via Accessibility API, graceful fallback), idle state, and clipboard changes.
+  - Event-triggered single-window visual capture (`ScreenCaptureKit` + in-memory 64-bit dHash dedup) for office/IM apps (**Feishu / DingTalk / Slack**, configurable via `~/.memex/config.json`) + idle/AC-gated Apple Vision local OCR with incremental line dedup and immediate post-OCR image deletion.
   - Coalesces continuous focus into `activity_spans` in memory.
   - Single-writer SQLite WAL + FTS5 (`~/.memex/raw.db`), flushing in batches every 10s or 50 events.
   - Exposes local Unix Domain Socket (`~/.memex/memex.sock`) and loopback HTTP (`127.0.0.1:41937`) for external collectors.
@@ -30,6 +31,8 @@ swift build -c release
 ```
 
 Optional: install as a macOS LaunchAgent using `daemon/com.memex.daemon.plist.template`.
+
+> Permissions: Grant **Accessibility** (for window titles) and **Screen Recording** (for Phase 2 Feishu/DingTalk/Slack window OCR) to `memex-daemon` in **System Settings → Privacy & Security**. Both degrade gracefully if not granted.
 
 ### 2. Enable the Zsh Hook
 
@@ -54,6 +57,7 @@ uv run memex status
 uv run memex timeline --hours 24
 uv run memex search "keyword"
 uv run memex stats --hours 24
+uv run memex ocr-flush
 uv run memex digest
 ```
 
@@ -77,13 +81,13 @@ For Phase 3 LLM-powered digestion, set `MEMEX_LLM_API_KEY`, `MEMEX_LLM_BASE_URL`
 ## Running Tests
 
 ```bash
-# Swift daemon (86 tests)
+# Swift daemon (139 tests)
 cd daemon && make test
 
 # Zsh hook tests
 ./integrations/zsh/test_zsh_hook.sh
 
-# Python CLI / MCP / Worker (68 tests)
+# Python CLI / MCP / Worker (75 tests)
 cd python && uv run pytest -v
 
 # Full cross-module end-to-end test
