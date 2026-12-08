@@ -400,6 +400,9 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
     title = str(result.daily_digest.get("title") or "").strip()
     if title:
         print(f"  daily digest : {title}")
+    report_path = getattr(result, "report_path", "")
+    if report_path:
+        print(f"  report       : {report_path}")
     tokens = _token_summary(
         result.prompt_tokens, result.completion_tokens, result.model_used
     )

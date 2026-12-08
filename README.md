@@ -108,12 +108,18 @@ Phase 3 uses ordered model profiles from `~/.memex/config.json`:
     },
     "l1_models": ["fast"],
     "l2_models": ["strong", "fast"]
+  },
+  "daily_report": {
+    "enabled": false,
+    "output_dir": "~/.memex/reports",
+    "template_path": ""
   }
 }
 ```
 
 - L1 `memex digest` runs hourly and writes sessions, `daily_activity` patterns, and `digest_runs` metrics.
-- L2 `memex consolidate` runs daily, consuming new sessions via the `l2_sessions` cursor and applying long-term memory add/update/deprecate operations plus a `daily_digest` pattern.
+- L2 `memex consolidate` runs daily, consuming new sessions via the `l2_sessions` cursor and applying long-term memory add/update/deprecate operations plus a `daily_digest` pattern (including a coherent `narrative` recap).
+- Optional HTML daily brief (`daily_report.enabled: true`, or shorthand `"daily_report": true`): whenever L2 actually processes new sessions and succeeds, Memex writes a standalone offline `<output_dir>/YYYY-MM-DD.html` report (skipped if L2 did not run, failed, or was a dry run). Set `template_path` to your own HTML template using `{{date}}`, `{{title}}`, `{{summary}}`, `{{narrative_html}}`, `{{highlights_html}}`, `{{open_questions_html}}`, `{{sessions_html}}`, `{{memories_html}}`, `{{apps_html}}`, or `{{report_json}}`.
 - Profiles are tried in order on timeout / 429 / 5xx; L1 falls back to a local heuristic if all fail, and L2 never advances its cursor on LLM failure.
 - Single-endpoint setups can still use `MEMEX_LLM_API_KEY`, `MEMEX_LLM_BASE_URL`, and `MEMEX_LLM_MODEL`.
 
@@ -144,7 +150,7 @@ cd daemon && make test
 # Zsh hook tests
 ./integrations/zsh/test_zsh_hook.sh
 
-# Python CLI / MCP / Worker (75 tests)
+# Python CLI / MCP / Worker (236 tests)
 cd python && uv run pytest -v
 
 # Full cross-module end-to-end test

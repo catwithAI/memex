@@ -50,9 +50,34 @@ public final class WorkspaceMonitor: @unchecked Sendable {
     private let lock = NSLock()
 
     private var timer: DispatchSourceTimer?
-    private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var lastFocusKey: String?
+    private var screenLocked = false
     private var started = false
+
+    private static let lockScreenBundleIDs: Set<String> = [
+        "com.apple.loginwindow",
+        "com.apple.screensaver.engine"
+    ]
+    private static let lockScreenAppNames: Set<String> = [
+        "loginwindow",
+        "screensaverengine"
+    ]
+
+    /// Returns `true` for macOS lock-screen / screen-saver processes that
+    /// should never be recorded as user activity.
+    public static func isLockScreenApp(bundleID: String, appName: String = "") -> Bool {
+        let normalizedBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedBundle.isEmpty && lockScreenBundleIDs.contains(normalizedBundle) {
+            return true
+        }
+        let normalizedName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedName.isEmpty && lockScreenAppNames.contains(normalizedName) {
+            return true
+        }
+        return false
+    }
 
     public init(
         tracker: SpanTracker,
@@ -87,15 +112,23 @@ public final class WorkspaceMonitor: @unchecked Sendable {
     }
 
     public func stop() {
-        let tokens = observers
-        observers.removeAll()
-        let center = NSWorkspace.shared.notificationCenter
-        for token in tokens {
-            center.removeObserver(token)
+        let wsTokens = workspaceObservers
+        workspaceObservers.removeAll()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for token in wsTokens {
+            wsCenter.removeObserver(token)
+        }
+
+        let distTokens = distributedObservers
+        distributedObservers.removeAll()
+        let distCenter = DistributedNotificationCenter.default()
+        for token in distTokens {
+            distCenter.removeObserver(token)
         }
 
         runOnQueue {
             started = false
+            screenLocked = false
             timer?.setEventHandler {}
             timer?.cancel()
             timer = nil
@@ -116,7 +149,73 @@ public final class WorkspaceMonitor: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.refresh() }
         }
-        observers.append(activation)
+        let screensSleep = center.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.handleScreenLocked() }
+        }
+        let willSleep = center.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.handleScreenLocked() }
+        }
+        let screensWake = center.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.refresh() }
+        }
+        workspaceObservers.append(contentsOf: [activation, screensSleep, willSleep, screensWake])
+
+        let distCenter = DistributedNotificationCenter.default()
+        let locked = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.handleScreenLocked() }
+        }
+        let unlocked = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async { self.handleScreenUnlocked() }
+        }
+        distributedObservers.append(contentsOf: [locked, unlocked])
+    }
+
+    private func handleScreenLocked() {
+        guard started else { return }
+        screenLocked = true
+        pauseForScreenLock(at: now())
+    }
+
+    private func handleScreenUnlocked() {
+        guard started else { return }
+        screenLocked = false
+        refresh()
+    }
+
+    private func pauseForScreenLock(at timestamp: Int64) {
+        if let completed = tracker.finish(at: timestamp) {
+            buffer.appendSpan(completed)
+            log?.debug(
+                "span closed on lock: \(completed.appName) '\(completed.windowTitle)' "
+                    + "\(String(format: "%.1f", completed.durationSec))s"
+            )
+        }
+        lastFocusKey = nil
     }
 
     private func startTimer() {
@@ -135,11 +234,20 @@ public final class WorkspaceMonitor: @unchecked Sendable {
 
     private func refresh() {
         guard started else { return }
+        let timestamp = now()
+        if screenLocked {
+            pauseForScreenLock(at: timestamp)
+            return
+        }
         let workspace = NSWorkspace.shared
         guard let application = workspace.frontmostApplication else { return }
 
         let bundleID = application.bundleIdentifier ?? ""
         let appName = application.localizedName ?? bundleID
+        if Self.isLockScreenApp(bundleID: bundleID, appName: appName) {
+            pauseForScreenLock(at: timestamp)
+            return
+        }
         let title = Self.focusedWindowTitle(pid: application.processIdentifier)
         let idleSeconds = Self.systemIdleSeconds()
         let isIdle = idleSeconds >= idleThreshold
@@ -163,7 +271,6 @@ public final class WorkspaceMonitor: @unchecked Sendable {
             isIdle: isIdle
         )
 
-        let timestamp = now()
         let transition = tracker.update(identity: identity, at: timestamp)
         if let completed = transition.completed {
             buffer.appendSpan(completed)

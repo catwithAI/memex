@@ -1035,16 +1035,6 @@ class Compactor:
         if focus:
             sections.append("## Focus Summary\n" + focus)
 
-        im_blocks: list[str] = []
-        for group in state.get("im") or []:
-            lines = group.get("lines") or []
-            if not lines:
-                continue
-            body = "\n".join("  " + line for line in lines)
-            im_blocks.append(f"[{group['header']}]\n{body}")
-        if im_blocks:
-            sections.append("## IM Conversations\n" + "\n\n".join(im_blocks))
-
         terminal = list(state.get("terminal") or [])
         if terminal:
             sections.append("## Terminal Activity\n" + "\n".join(terminal))
@@ -1054,6 +1044,19 @@ class Compactor:
             sections.append(
                 "## Browser Research\n"
                 + "\n".join(self._render_browser(item) for item in browser)
+            )
+
+        im_blocks: list[str] = []
+        for group in state.get("im") or []:
+            lines = group.get("lines") or []
+            if not lines:
+                continue
+            body = "\n".join("  " + line for line in lines)
+            im_blocks.append(f"[{group['header']}]\n{body}")
+        if im_blocks:
+            sections.append(
+                "## IM Conversations (Screen OCR; passive unless user spoke or followed up)\n"
+                + "\n\n".join(im_blocks)
             )
 
         clipboard = list(state.get("clipboard") or [])
