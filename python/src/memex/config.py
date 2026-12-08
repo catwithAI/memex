@@ -4,20 +4,31 @@ Everything lives under ``MEMEX_DATA_DIR`` (default ``~/.memex``).  The daemon
 owns ``raw.db``; the Python side owns ``memory.db``.  Both the Unix socket and
 the HTTP port belong to the daemon but are resolved here so that CLI/MCP users
 can display or connect to them consistently.
+
+An optional ``<data_dir>/config.json`` file can tune LLM profiles and the
+digestion cadence; environment variables always win over the file so existing
+``MEMEX_LLM_*``-based deployments keep working unchanged.
 """
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping, Sequence
 
 DEFAULT_HTTP_PORT = 41937
 DEFAULT_DATA_DIRNAME = ".memex"
 
 ENV_DATA_DIR = "MEMEX_DATA_DIR"
 ENV_HTTP_PORT = "MEMEX_HTTP_PORT"
+
+ENV_LLM_API_KEY = "MEMEX_LLM_API_KEY"
+ENV_LLM_BASE_URL = "MEMEX_LLM_BASE_URL"
+ENV_LLM_MODEL = "MEMEX_LLM_MODEL"
+
+DEFAULT_LLM_TIMEOUT = 60.0
 
 
 def resolve_data_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -82,6 +93,11 @@ class Config:
     def daemon_log_path(self) -> Path:
         return self.data_dir / "daemon.log"
 
+    @property
+    def config_path(self) -> Path:
+        """Path of the optional user configuration file."""
+        return self.data_dir / "config.json"
+
     def ensure_data_dir(self) -> Path:
         """Create the data directory (and media dir) if missing."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -92,3 +108,246 @@ class Config:
 def load_config(env: Mapping[str, str] | None = None) -> Config:
     """Convenience wrapper around :meth:`Config.from_env`."""
     return Config.from_env(env)
+
+
+# --------------------------------------------------------------------- user file
+def load_user_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Read ``<data_dir>/config.json``; return ``{}`` when absent or invalid.
+
+    The loader is deliberately forgiving: a corrupt or unreadable file must
+    never prevent the daemon, CLI or MCP server from starting.
+    """
+    path = Path(config_path) if config_path is not None else load_config().config_path
+    try:
+        raw = path.read_text(encoding="utf-8")
+        value = json.loads(raw)
+    except (OSError, TypeError, ValueError):
+        return {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+# ------------------------------------------------------------------ LLM config
+@dataclass(slots=True)
+class LLMProfile:
+    """A single OpenAI-compatible endpoint profile."""
+
+    name: str
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+    api_key_env: str = ""
+    timeout: float = DEFAULT_LLM_TIMEOUT
+    max_retries: int = 2
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+    def resolve_api_key(self, env: Mapping[str, str] | None = None) -> str:
+        """Return the inline key, else the value of ``api_key_env``."""
+        if self.api_key:
+            return self.api_key.strip()
+        if not self.api_key_env:
+            return ""
+        source = os.environ if env is None else env
+        return (source.get(self.api_key_env) or "").strip()
+
+
+@dataclass(slots=True)
+class LLMConfig:
+    """Ordered LLM profiles plus the model preference lists per tier."""
+
+    profiles: dict[str, LLMProfile] = field(default_factory=dict)
+    l1_models: tuple[str, ...] = ()
+    l2_models: tuple[str, ...] = ()
+    default_timeout: float = DEFAULT_LLM_TIMEOUT
+
+
+@dataclass(slots=True)
+class DigestionConfig:
+    """Cadence and chunking knobs for the cold-path digest worker."""
+
+    settle_minutes: int = 10
+    max_chunk_minutes: int = 90
+    max_token_budget: int = 3500
+    l1_interval_sec: int = 3600
+    l2_hour: int = 23
+    l2_minute: int = 30
+
+
+def _as_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    return str(value).strip()
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if result > 0 else default
+
+
+def _as_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and result < minimum:
+        return default
+    return result
+
+
+def _as_name_tuple(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, Sequence):
+        return ()
+    names: list[str] = []
+    for item in value:
+        name = _as_str(item)
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _build_profile(
+    name: str,
+    raw: Any,
+    default_timeout: float,
+    fallback: LLMProfile | None = None,
+) -> LLMProfile | None:
+    if isinstance(raw, str):
+        raw = {"base_url": raw}
+    if not isinstance(raw, Mapping):
+        return None
+    extra = raw.get("extra_headers")
+    if not isinstance(extra, Mapping):
+        extra_headers: dict[str, str] = {}
+    else:
+        extra_headers = {
+            _as_str(key): _as_str(value)
+            for key, value in extra.items()
+            if _as_str(key)
+        }
+    base = fallback
+    return LLMProfile(
+        name=name,
+        base_url=_as_str(raw.get("base_url"), base.base_url if base else ""),
+        model=_as_str(raw.get("model"), base.model if base else ""),
+        api_key=_as_str(raw.get("api_key"), base.api_key if base else ""),
+        api_key_env=_as_str(raw.get("api_key_env"), base.api_key_env if base else ""),
+        timeout=_as_float(
+            raw.get("timeout"), base.timeout if base else default_timeout
+        ),
+        max_retries=_as_int(
+            raw.get("max_retries"), base.max_retries if base else 2, minimum=0
+        ),
+        extra_headers=extra_headers
+        or (dict(base.extra_headers) if base is not None else {}),
+    )
+
+
+def load_llm_config(
+    user_cfg: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> LLMConfig:
+    """Merge ``config.json`` LLM settings with ``MEMEX_LLM_*`` overrides.
+
+    Environment variables create (or update) an ``"env"`` profile which is
+    placed first in both tiers, so the historical env-only setup continues to
+    work without a config file.
+    """
+    env = os.environ if env is None else env
+    base_cfg: Mapping[str, Any] = user_cfg if isinstance(user_cfg, Mapping) else {}
+    raw_llm = base_cfg.get("llm")
+    if not isinstance(raw_llm, Mapping):
+        raw_llm = {}
+
+    default_timeout = _as_float(
+        raw_llm.get("default_timeout"), DEFAULT_LLM_TIMEOUT
+    )
+
+    profiles: dict[str, LLMProfile] = {}
+    raw_profiles = raw_llm.get("profiles")
+    if isinstance(raw_profiles, Mapping):
+        for name, raw in raw_profiles.items():
+            name_text = _as_str(name)
+            if not name_text:
+                continue
+            profile = _build_profile(name_text, raw, default_timeout)
+            if profile is not None:
+                profiles[name_text] = profile
+    elif isinstance(raw_profiles, list):
+        for raw in raw_profiles:
+            if not isinstance(raw, Mapping):
+                continue
+            name_text = _as_str(raw.get("name"))
+            if not name_text:
+                continue
+            profile = _build_profile(name_text, raw, default_timeout)
+            if profile is not None:
+                profiles[name_text] = profile
+
+    env_api_key = _as_str(env.get(ENV_LLM_API_KEY))
+    env_base_url = _as_str(env.get(ENV_LLM_BASE_URL))
+    env_model = _as_str(env.get(ENV_LLM_MODEL))
+    if env_api_key or env_base_url or env_model:
+        existing = profiles.get("env")
+        env_values: dict[str, Any] = {}
+        if env_base_url:
+            env_values["base_url"] = env_base_url
+        if env_model:
+            env_values["model"] = env_model
+        if env_api_key:
+            env_values["api_key"] = env_api_key
+        built = _build_profile(
+            "env",
+            env_values,
+            default_timeout,
+            fallback=existing,
+        )
+        if built is not None:
+            profiles["env"] = built
+
+    l1_models = _as_name_tuple(raw_llm.get("l1_models"))
+    l2_models = _as_name_tuple(raw_llm.get("l2_models"))
+    if not l1_models:
+        l1_models = tuple(profiles)
+    if not l2_models:
+        l2_models = tuple(profiles)
+
+    if "env" in profiles:
+        l1_models = ("env",) + tuple(name for name in l1_models if name != "env")
+        l2_models = ("env",) + tuple(name for name in l2_models if name != "env")
+
+    return LLMConfig(
+        profiles=profiles,
+        l1_models=l1_models,
+        l2_models=l2_models,
+        default_timeout=default_timeout,
+    )
+
+
+def load_digestion_config(
+    user_cfg: Mapping[str, Any] | None = None,
+) -> DigestionConfig:
+    """Read the optional ``digestion`` object, clamping values sensibly."""
+    base_cfg: Mapping[str, Any] = user_cfg if isinstance(user_cfg, Mapping) else {}
+    raw = base_cfg.get("digestion")
+    if not isinstance(raw, Mapping):
+        raw = {}
+    l2_hour = _as_int(raw.get("l2_hour"), 23, minimum=0)
+    l2_minute = _as_int(raw.get("l2_minute"), 30, minimum=0)
+    if l2_hour > 23:
+        l2_hour = 23
+    if l2_minute > 59:
+        l2_minute = 30
+    return DigestionConfig(
+        settle_minutes=_as_int(raw.get("settle_minutes"), 10, minimum=0),
+        max_chunk_minutes=_as_int(raw.get("max_chunk_minutes"), 90, minimum=1),
+        max_token_budget=_as_int(raw.get("max_token_budget"), 3500, minimum=1),
+        l1_interval_sec=_as_int(raw.get("l1_interval_sec"), 3600, minimum=1),
+        l2_hour=l2_hour,
+        l2_minute=l2_minute,
+    )

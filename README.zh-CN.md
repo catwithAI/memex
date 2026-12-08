@@ -14,7 +14,10 @@
   - 暴露本地 Unix Domain Socket（`~/.memex/memex.sock`）和回环 HTTP 接口（`127.0.0.1:41937`）供外部采集器推送事件。
 - **`integrations/zsh/`** — 零阻塞 Zsh Hook（`preexec`/`precmd`，耗时 ~1ms，纯 zsh 检测 git 信息与 JSON 转义）。
 - **`integrations/browser/`** — 零构建步骤的 Chrome / Arc Manifest V3 扩展，记录标签页实际停留时长及可读正文。
-- **`python/`** — 由 `uv` 管理的 Python 包（`memex` CLI + `memex-mcp` stdio MCP Server + 冷路径消化 Worker，派生记忆写入 `~/.memex/memory.db`）。
+- **`python/`** — 由 `uv` 管理的 Python 包（`memex` CLI + `memex-mcp` stdio MCP Server + 冷路径消化 Worker，派生记忆写入 `~/.memex/memory.db`）：
+  - Phase 3 在每次云端 LLM 调用前执行五层隐私/压缩管线。
+  - L1 每小时 `memex digest`（会话 + 每日活动），L2 每日 `memex consolidate`（长期记忆 add/update/deprecate）。
+  - 多模型路由、CJK trigram FTS5 检索与 LaunchAgent 定时调度（`memex schedule`）。
 
 完整架构与数据契约见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 和 [docs/schema.sql](docs/schema.sql)。
 
@@ -59,7 +62,12 @@ uv run memex search "关键词"
 uv run memex stats --hours 24
 uv run memex ocr-flush
 uv run memex digest
+uv run memex digest --dry-run --show-compaction
+uv run memex consolidate
+uv run memex schedule install     # 也可用 status / uninstall
 ```
+
+`memex digest --show-compaction` 会在 L1 LLM 调用前打印各来源的原始/压缩后大小、压缩比与最终打包的 prompt。
 
 也可以用 `uv tool install --editable ./python` 将 `memex` 和 `memex-mcp` 安装到全局 PATH。
 
@@ -76,7 +84,56 @@ uv run memex digest
 }
 ```
 
-如需启用 Phase 3 云端 LLM 摘要提炼，在运行 `memex digest` 前配置环境变量 `MEMEX_LLM_API_KEY`、`MEMEX_LLM_BASE_URL` 和 `MEMEX_LLM_MODEL`。
+### 5. 配置 Phase 3 LLM 路由与定时调度
+
+Phase 3 通过 `~/.memex/config.json` 中的有序模型 profile 工作：
+
+```json
+{
+  "privacy": {
+    "excluded_apps": ["com.apple.keychainaccess"],
+    "excluded_domains": ["bank.example.com"],
+    "excluded_keywords": [" confidential "]
+  },
+  "llm": {
+    "profiles": {
+      "fast": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_FAST",
+        "model": "fast-model"
+      },
+      "strong": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_STRONG",
+        "model": "strong-model"
+      }
+    },
+    "l1_models": ["fast"],
+    "l2_models": ["strong", "fast"]
+  }
+}
+```
+
+- L1 `memex digest` 每小时运行，写入会话、`daily_activity` 模式与 `digest_runs` 指标。
+- L2 `memex consolidate` 每日运行，通过 `l2_sessions` 游标消费新会话，执行长期记忆 add/update/deprecate 操作并写入 `daily_digest` 模式。
+- profile 按顺序尝试，遇到超时 / 429 / 5xx 自动降级；L1 全部失败时回退本地启发式摘要，L2 在 LLM 失败时不推进游标。
+- 单端点场景仍可使用 `MEMEX_LLM_API_KEY`、`MEMEX_LLM_BASE_URL`、`MEMEX_LLM_MODEL`。
+
+安装两个轻量后台 LaunchAgent（每小时 `com.memex.digest-l1` 与每天 23:30 的 `com.memex.digest-l2`，均带文件锁重入保护）：
+
+```bash
+uv run memex schedule install
+uv run memex schedule status
+uv run memex schedule uninstall
+```
+
+---
+
+## 演进路线
+
+- **Phase 1（已完成）**：Swift 守护进程（`raw.db`、活动片段、Unix Socket + HTTP）、Zsh Hook、浏览器扩展、Python CLI + MCP Server。
+- **Phase 2（已完成）**：可配置的飞书 / 钉钉 / Slack 视觉采集（`ScreenCaptureKit` + dHash 去重 + 插电/空闲调度的 Apple Vision 本地 OCR）。
+- **Phase 3（已完成）**：云端 LLM 消化与五层隐私/压缩管线、L1/L2 双层整合、多模型路由、CJK trigram FTS5 检索、`digest_runs` 可观测性与 LaunchAgent 定时调度。
 
 ---
 

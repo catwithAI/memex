@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import urllib.error
 from pathlib import Path
 
 import pytest
 
 from memex import worker as worker_module
+from memex.config import LLMConfig, LLMProfile
+from memex.llm import ModelRouter
 from memex.memory_store import MemoryStore
 from memex.raw_store import RawStore
 from memex.worker import (
+    DAILY_DIGEST_PATTERN_TYPE,
+    DEFAULT_L2_CURSOR_NAME,
     Chunk,
+    ConsolidationResult,
+    ConsolidationWorker,
     DigestWorker,
     HeuristicSummarizer,
     OpenAICompatSummarizer,
     RawEvent,
+    RouterSummarizer,
     _chat_completions_url,
     build_summarizer,
     group_events,
@@ -379,3 +388,586 @@ def test_digest_second_day_only(worker: DigestWorker) -> None:
     assert result.sessions_created == 1
     assert result.patterns_written == 1
     assert result.patterns[0]["label"] == "2023-11-15"
+
+
+# ------------------------------------------------------- phase 3 helpers
+def _profile(name: str, model: str) -> LLMProfile:
+    return LLMProfile(
+        name=name,
+        base_url="https://api.example.com/v1",
+        model=model,
+        api_key="sk-test",
+        max_retries=0,
+    )
+
+
+def _router(
+    profiles: dict[str, LLMProfile],
+    *,
+    l1: tuple[str, ...] = (),
+    l2: tuple[str, ...] = (),
+    transport=None,
+) -> ModelRouter:
+    return ModelRouter(
+        LLMConfig(profiles=profiles, l1_models=l1, l2_models=l2),
+        env={},
+        transport=transport,
+    )
+
+
+def _completion(content: dict, usage: dict | None = None) -> dict:
+    body: dict = {"choices": [{"message": {"content": json.dumps(content)}}]}
+    if usage is not None:
+        body["usage"] = usage
+    return body
+
+
+def _worker(
+    raw_db,
+    tmp_path: Path,
+    *,
+    summarizer=None,
+    router: ModelRouter | None = None,
+) -> DigestWorker:
+    memory = MemoryStore(tmp_path / "memory.db")
+    return DigestWorker(
+        raw_store=RawStore(raw_db.path),
+        memory_store=memory,
+        summarizer=summarizer,
+        router=router,
+    )
+
+
+# ------------------------------------------------------- soft chunk splitting
+def test_group_events_soft_splits_long_chunks() -> None:
+    events = [
+        _event(1 + index, BASE_TS + index * 10 * 60_000, repo="memex")
+        for index in range(16)  # 150 minutes of 10-minute-separated activity
+    ]
+    chunks = group_events(events)
+    assert len(chunks) == 2
+    for chunk in chunks:
+        assert chunk.end_ts - chunk.start_ts <= 90 * 60_000
+    assert chunks[0].event_ids == list(range(1, 11))
+    assert chunks[1].event_ids == list(range(11, 17))
+
+
+def test_group_events_max_chunk_zero_disables_split() -> None:
+    events = [
+        _event(1 + index, BASE_TS + index * 10 * 60_000, repo="memex")
+        for index in range(16)
+    ]
+    assert len(group_events(events, max_chunk_ms=0)) == 1
+
+
+# ---------------------------------------------------------- settle window
+def test_digest_settle_window_holds_back_active_tail(raw_db, tmp_path: Path) -> None:
+    now = BASE_TS + DAY_MS
+    old_id = raw_db.add_event(
+        now - 60 * 60_000,
+        "terminal",
+        "cmd_exec",
+        context_key="memex",
+        text_content="pytest -q",
+        payload={"command": "pytest -q", "git_repo": "memex"},
+    )
+    tail_id = raw_db.add_event(
+        now - 5 * 60_000,
+        "terminal",
+        "cmd_exec",
+        context_key="memex",
+        text_content="uv sync",
+        payload={"command": "uv sync", "git_repo": "memex"},
+    )
+    instance = _worker(raw_db, tmp_path, summarizer=HeuristicSummarizer())
+    try:
+        first = instance.run(now_ts=now)
+        assert first.chunks == 1
+        assert first.unsettled_chunks == 1
+        assert first.sessions_created == 1
+        assert first.cursor_after == old_id
+        assert instance.memory.get_cursor("events") == old_id
+
+        # The active tail is not re-processed and the cursor never moves past it.
+        again = instance.run(now_ts=now)
+        assert again.events_scanned == 1
+        assert again.chunks == 0
+        assert again.sessions_created == 0
+        assert again.unsettled_chunks == 1
+        assert again.cursor_after == old_id
+        assert instance.memory.get_cursor("events") == old_id
+
+        # Once it settles the tail is digested and the cursor advances.
+        settled = instance.run(now_ts=now + 11 * 60_000)
+        assert settled.chunks == 1
+        assert settled.unsettled_chunks == 0
+        assert settled.sessions_created == 1
+        assert settled.cursor_after == tail_id
+        assert instance.memory.get_cursor("events") == tail_id
+    finally:
+        instance.memory.close()
+
+
+def test_digest_settle_minutes_zero_processes_active_tail(raw_db, tmp_path: Path) -> None:
+    now = BASE_TS + DAY_MS
+    raw_db.add_event(
+        now - 60 * 60_000,
+        "terminal",
+        "cmd_exec",
+        context_key="memex",
+        text_content="pytest -q",
+        payload={"command": "pytest -q", "git_repo": "memex"},
+    )
+    last_id = raw_db.add_event(
+        now - 60_000,
+        "terminal",
+        "cmd_exec",
+        context_key="memex",
+        text_content="uv sync",
+        payload={"command": "uv sync", "git_repo": "memex"},
+    )
+    instance = _worker(raw_db, tmp_path, summarizer=HeuristicSummarizer())
+    try:
+        result = instance.run(settle_minutes=0, now_ts=now)
+        assert result.chunks == 2
+        assert result.unsettled_chunks == 0
+        assert result.sessions_created == 2
+        assert result.cursor_after == last_id
+    finally:
+        instance.memory.close()
+
+
+# ------------------------------------------------------------- file lock
+def test_digest_l1_lock_prevents_overlap(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("MEMEX_DATA_DIR", str(tmp_path))
+    instance = _worker(seeded_raw, tmp_path, summarizer=HeuristicSummarizer())
+    instance.lock_timeout = 0.0
+    path = tmp_path / "digest_l1.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        blocked = instance.run()
+        assert blocked.status == "locked"
+        assert blocked.cursor_after == 0
+        assert blocked.sessions_created == 0
+        assert instance.memory.get_cursor("events") == 0
+        assert instance.memory.get_counts()["sessions"] == 0
+        assert instance.memory.get_recent_digest_runs(run_type="l1")[0]["status"] == (
+            "locked"
+        )
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    try:
+        resumed = instance.run()
+        assert resumed.status == "ok"
+        assert resumed.sessions_created == 2
+        assert resumed.cursor_after == 7
+    finally:
+        instance.memory.close()
+
+
+# ---------------------------------------------------- empty-chunk short circuit
+def test_empty_chunk_advances_cursor_without_llm(raw_db, tmp_path: Path) -> None:
+    class CountingSummarizer:
+        name = "counting"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def summarize(self, chunk):
+            self.calls += 1
+            return HeuristicSummarizer().summarize(chunk)
+
+    now = BASE_TS + DAY_MS
+    noise_id = raw_db.add_event(
+        now - 60 * 60_000,
+        "system",
+        "app_focus",
+        app="1Password",
+        context_key="",
+        text_content="unlock vault",
+        payload={"app_name": "1Password"},
+    )
+    summarizer = CountingSummarizer()
+    instance = _worker(raw_db, tmp_path, summarizer=summarizer)
+    try:
+        result = instance.run(now_ts=now)
+        assert summarizer.calls == 0
+        assert result.chunks == 1
+        assert result.skipped_empty_chunks == 1
+        assert result.sessions_created == 0
+        assert result.cursor_after == noise_id
+        assert instance.memory.get_cursor("events") == noise_id
+    finally:
+        instance.memory.close()
+
+
+# ------------------------------------------- compaction + privacy + spans
+def test_digest_compaction_redaction_and_spans(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
+    secret = "sk-" + "a" * 24  # synthetic credential matching the redactor
+    seeded_raw.add_event(
+        BASE_TS + DAY_MS + 3_700_000,
+        "terminal",
+        "cmd_exec",
+        app="zsh",
+        context_key="memex",
+        text_content=f"export TOKEN={secret}",
+        payload={
+            "command": f"curl -H 'Authorization: Bearer {secret}' https://x.test",
+            "git_repo": "memex",
+        },
+    )
+
+    captured: list[dict] = []
+
+    def transport(url, payload, headers, timeout):
+        captured.append(payload)
+        return (
+            200,
+            _completion(
+                {
+                    "title": "memex work",
+                    "summary": "Worked on the memory pipeline.",
+                    "project": "memex",
+                    "people": [],
+                    "decisions": [],
+                    "open_questions": [],
+                },
+                usage={"prompt_tokens": 100, "completion_tokens": 20},
+            ),
+        )
+
+    router = _router(
+        {"primary": _profile("primary", "primary-model")},
+        l1=("primary",),
+        transport=transport,
+    )
+    instance = _worker(seeded_raw, tmp_path, router=router)
+    try:
+        result = instance.run()
+        assert result.status == "ok"
+        assert result.model_used == "primary-model"
+        assert result.prompt_tokens == 200  # two chunks x 100
+        assert result.completion_tokens == 40
+        assert result.skipped_empty_chunks == 0
+
+        # Compaction observability.
+        assert result.raw_chars > 0
+        assert result.compacted_chars > 0
+        assert 0.0 < result.compression_ratio < 1.0
+        assert len(result.compaction) == 2
+        first = result.compaction[0]
+        assert "Focus Summary" in first["prompt_preview"]
+        assert "Terminal" in first["prompt_preview"]
+        assert (
+            sum(entry["stats"]["redactions"] for entry in result.compaction) >= 1
+        )
+
+        # The prompt sent to the LLM is the redacted compacted text.
+        prompt = "\n".join(item["messages"][1]["content"] for item in captured)
+        assert "[REDACTED:API_KEY]" in prompt
+        assert secret not in prompt
+        assert "Terminal" in prompt
+
+        runs = instance.memory.get_recent_digest_runs(run_type="l1")
+        assert len(runs) == 1
+        run = runs[0]
+        assert run["status"] == "ok"
+        assert run["model"] == "primary-model"
+        assert run["prompt_tokens"] == 200
+        assert run["raw_events"] == 8
+        assert run["sessions_created"] == 2
+        assert run["raw_chars"] > 0
+        assert 0.0 < run["compression_ratio"] < 1.0
+    finally:
+        instance.memory.close()
+
+
+# --------------------------------------------- router summarizer / fallback
+def test_digest_router_falls_back_across_profiles_and_records_tokens(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
+    calls = {"total": 0, "primary": 0, "backup": 0}
+
+    def transport(url, payload, headers, timeout):
+        calls["total"] += 1
+        model = payload["model"]
+        if model == "primary-model":
+            calls["primary"] += 1
+            return (500, {"error": "primary is down"})
+        calls["backup"] += 1
+        return (
+            200,
+            _completion(
+                {
+                    "title": "backup summary",
+                    "summary": "Fallback profile handled it.",
+                    "project": "memex",
+                    "people": ["Alice"],
+                    "decisions": ["ship it"],
+                    "open_questions": [],
+                },
+                usage={"prompt_tokens": 50, "completion_tokens": 10},
+            ),
+        )
+
+    router = _router(
+        {
+            "primary": _profile("primary", "primary-model"),
+            "backup": _profile("backup", "backup-model"),
+        },
+        l1=("primary", "backup"),
+        transport=transport,
+    )
+    instance = _worker(seeded_raw, tmp_path, router=router)
+    assert isinstance(instance.summarizer, RouterSummarizer)
+    try:
+        result = instance.run()
+        assert calls["primary"] >= 1
+        assert calls["backup"] == 2
+        assert result.model_used == "backup-model"
+        assert result.prompt_tokens == 100
+        assert result.completion_tokens == 20
+        assert result.sessions_created == 2
+
+        runs = instance.memory.get_recent_digest_runs(run_type="l1")
+        assert runs[0]["model"] == "backup-model"
+        assert runs[0]["prompt_tokens"] == 100
+        assert runs[0]["completion_tokens"] == 20
+        sessions = instance.memory.recent_sessions()
+        assert any(s["title"] == "backup summary" for s in sessions)
+        assert any("Alice" in s["people"] for s in sessions)
+    finally:
+        instance.memory.close()
+
+
+def test_digest_falls_back_to_heuristic_when_all_router_profiles_fail(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
+
+    def transport(url, payload, headers, timeout):
+        return (503, {"error": "unavailable"})
+
+    router = _router(
+        {"primary": _profile("primary", "primary-model")},
+        l1=("primary",),
+        transport=transport,
+    )
+    instance = _worker(seeded_raw, tmp_path, router=router)
+    try:
+        with pytest.warns(UserWarning):
+            result = instance.run()
+        assert result.sessions_created == 2
+        assert result.model_used == ""
+        assert result.prompt_tokens == 0
+        assert all("memex" in summary["title"] for summary in result.summaries)
+        assert instance.memory.get_counts()["sessions"] == 2
+    finally:
+        instance.memory.close()
+
+
+# ------------------------------------------------------ L2 consolidation
+def _seed_sessions(memory: MemoryStore) -> tuple[int, int]:
+    first = memory.insert_session(
+        start_ts=BASE_TS,
+        end_ts=BASE_TS + 30 * 60_000,
+        title="Session one",
+        summary="Worked on the memex L1 pipeline.",
+        project="memex",
+        people=["Alice"],
+        decisions=["Ship the L2 consolidation"],
+    )
+    second = memory.insert_session(
+        start_ts=BASE_TS + 60 * 60_000,
+        end_ts=BASE_TS + 90 * 60_000,
+        title="Session two",
+        summary="Reviewed memory operations and digests.",
+        project="memex",
+    )
+    return first, second
+
+
+def test_consolidation_applies_operations_writes_digest_and_advances_cursor(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryStore(tmp_path / "memory.db")
+    try:
+        _, last_id = _seed_sessions(memory)
+        memory.upsert_memory("project", "memex", "Old memex notes", confidence=0.4)
+        memory.upsert_memory("preference", "old-editor", "Used an obsolete editor")
+
+        captured: list[dict] = []
+
+        def transport(url, payload, headers, timeout):
+            captured.append(payload)
+            return (
+                200,
+                _completion(
+                    {
+                        "memory_operations": [
+                            {
+                                "op": "add",
+                                "category": "person",
+                                "key": "alice",
+                                "content": "Alice reviews memex changes",
+                                "confidence": 0.8,
+                            },
+                            {
+                                "op": "update",
+                                "category": "project",
+                                "key": "memex",
+                                "content": "Memex is an L1/L2 memory system",
+                                "confidence": 0.9,
+                            },
+                            {
+                                "op": "deprecate",
+                                "category": "preference",
+                                "key": "old-editor",
+                                "content": "",
+                                "confidence": 0.0,
+                            },
+                        ],
+                        "daily_digest": {
+                            "title": "Daily 2023-11-14",
+                            "summary": "Refined the memex pipeline.",
+                            "highlights": ["L2 consolidation works"],
+                            "open_questions": ["Add embeddings?"],
+                        },
+                    },
+                    usage={"prompt_tokens": 300, "completion_tokens": 80},
+                ),
+            )
+
+        router = _router(
+            {"strong": _profile("strong", "strong-model")},
+            l2=("strong",),
+            transport=transport,
+        )
+        worker = ConsolidationWorker(memory_store=memory, router=router)
+        result = worker.run()
+
+        assert isinstance(result, ConsolidationResult)
+        assert result.status == "ok"
+        assert result.sessions_processed == 2
+        assert result.memories_added == 1
+        assert result.memories_updated == 1
+        assert result.memories_deprecated == 1
+        assert result.patterns_written == 1
+        assert result.model_used == "strong-model"
+        assert result.prompt_tokens == 300
+        assert result.completion_tokens == 80
+        assert result.cursor_after == last_id
+        assert memory.get_cursor(DEFAULT_L2_CURSOR_NAME) == last_id
+
+        # Prompt carries both the new sessions and the active memory context.
+        prompt = captured[0]["messages"][1]["content"]
+        assert "Session one" in prompt
+        assert "Old memex notes" in prompt
+
+        memories = {item["key"]: item for item in memory.list_memories(limit=50)}
+        assert memories["alice"]["content"] == "Alice reviews memex changes"
+        assert memories["memex"]["content"] == "Memex is an L1/L2 memory system"
+        assert memories["old-editor"]["confidence"] == 0
+
+        patterns = memory.query_patterns(pattern_type=DAILY_DIGEST_PATTERN_TYPE)
+        assert len(patterns) == 1
+        assert patterns[0]["label"] == "Daily 2023-11-14"
+        assert patterns[0]["metrics"]["summary"] == "Refined the memex pipeline."
+        assert patterns[0]["metrics"]["session_count"] == 2
+
+        runs = memory.get_recent_digest_runs(run_type="l2")
+        assert len(runs) == 1
+        assert runs[0]["status"] == "ok"
+        assert runs[0]["model"] == "strong-model"
+        assert runs[0]["memories_affected"] == 3
+    finally:
+        memory.close()
+
+
+def test_consolidation_skips_without_llm_and_keeps_cursor(tmp_path: Path) -> None:
+    memory = MemoryStore(tmp_path / "memory.db")
+    try:
+        _seed_sessions(memory)
+        worker = ConsolidationWorker(
+            memory_store=memory, router=ModelRouter(LLMConfig(), env={})
+        )
+        result = worker.run()
+
+        assert result.status == "skipped_no_llm"
+        assert result.error
+        assert result.cursor_before == 0
+        assert result.cursor_after == 0
+        assert memory.get_cursor(DEFAULT_L2_CURSOR_NAME) == 0
+        assert memory.get_counts()["patterns"] == 0
+
+        runs = memory.get_recent_digest_runs(run_type="l2")
+        assert len(runs) == 1
+        assert runs[0]["status"] == "skipped_no_llm"
+        assert runs[0]["error"]
+    finally:
+        memory.close()
+
+
+def test_consolidation_does_not_advance_cursor_on_llm_failure(tmp_path: Path) -> None:
+    memory = MemoryStore(tmp_path / "memory.db")
+    try:
+        _seed_sessions(memory)
+
+        def transport(url, payload, headers, timeout):
+            return (500, {"error": "down"})
+
+        router = _router(
+            {"strong": _profile("strong", "strong-model")},
+            l2=("strong",),
+            transport=transport,
+        )
+        worker = ConsolidationWorker(memory_store=memory, router=router)
+        result = worker.run()
+
+        assert result.status == "error"
+        assert "500" in result.error
+        assert result.cursor_after == 0
+        assert memory.get_cursor(DEFAULT_L2_CURSOR_NAME) == 0
+        assert memory.get_counts()["memories"] == 0
+        assert memory.get_counts()["patterns"] == 0
+
+        runs = memory.get_recent_digest_runs(run_type="l2")
+        assert len(runs) == 1
+        assert runs[0]["status"] == "error"
+        assert runs[0]["error"]
+    finally:
+        memory.close()
+
+
+def test_consolidation_no_new_sessions_makes_no_llm_call(tmp_path: Path) -> None:
+    memory = MemoryStore(tmp_path / "memory.db")
+    try:
+        calls = {"count": 0}
+
+        def transport(url, payload, headers, timeout):  # pragma: no cover - must not run
+            calls["count"] += 1
+            return (200, _completion({"memory_operations": [], "daily_digest": {}}))
+
+        router = _router(
+            {"strong": _profile("strong", "strong-model")},
+            l2=("strong",),
+            transport=transport,
+        )
+        worker = ConsolidationWorker(memory_store=memory, router=router)
+        result = worker.run()
+
+        assert calls["count"] == 0
+        assert result.sessions_processed == 0
+        assert result.status == "ok"
+        assert result.cursor_after == 0
+        assert memory.get_recent_digest_runs(run_type="l2") == []
+    finally:
+        memory.close()

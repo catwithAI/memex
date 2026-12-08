@@ -14,7 +14,10 @@ A lightweight, IO-friendly, unobtrusive personal activity & memory recorder for 
   - Exposes local Unix Domain Socket (`~/.memex/memex.sock`) and loopback HTTP (`127.0.0.1:41937`) for external collectors.
 - **`integrations/zsh/`** — Zero-blocking Zsh hook (`preexec`/`precmd`, ~1ms overhead, pure-zsh git detection & JSON escaping).
 - **`integrations/browser/`** — Zero-build Manifest V3 Chrome/Arc extension tracking tab dwell time and readable page content.
-- **`python/`** — `uv`-managed Python package (`memex` CLI + `memex-mcp` stdio MCP server + cold-path digest worker writing to `~/.memex/memory.db`).
+- **`python/`** — `uv`-managed Python package (`memex` CLI + `memex-mcp` stdio MCP server + cold-path digestion worker writing to `~/.memex/memory.db`):
+  - Phase 3 five-layer privacy/compaction pipeline before every cloud LLM call.
+  - L1 hourly `memex digest` (sessions + daily activity) and L2 daily `memex consolidate` (long-term memory add/update/deprecate).
+  - Multi-model routing, CJK trigram FTS5 search, and LaunchAgent scheduling (`memex schedule`).
 
 See [docs/design.md](docs/design.md) and [docs/schema.sql](docs/schema.sql) for the full design and data contract.
 
@@ -59,7 +62,12 @@ uv run memex search "keyword"
 uv run memex stats --hours 24
 uv run memex ocr-flush
 uv run memex digest
+uv run memex digest --dry-run --show-compaction
+uv run memex consolidate
+uv run memex schedule install     # or: status | uninstall
 ```
+
+`memex digest --show-compaction` prints per-source raw/compacted sizes, the compression ratio, and the packed prompt before the L1 LLM call.
 
 To configure the stdio MCP server in your AI client:
 
@@ -74,7 +82,56 @@ To configure the stdio MCP server in your AI client:
 }
 ```
 
-For Phase 3 LLM-powered digestion, set `MEMEX_LLM_API_KEY`, `MEMEX_LLM_BASE_URL`, and `MEMEX_LLM_MODEL` before running `uv run memex digest`.
+### 5. Configure Phase 3 LLM Routing & Scheduling
+
+Phase 3 uses ordered model profiles from `~/.memex/config.json`:
+
+```json
+{
+  "privacy": {
+    "excluded_apps": ["com.apple.keychainaccess"],
+    "excluded_domains": ["bank.example.com"],
+    "excluded_keywords": [" confidential "]
+  },
+  "llm": {
+    "profiles": {
+      "fast": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_FAST",
+        "model": "fast-model"
+      },
+      "strong": {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "MEMEX_LLM_API_KEY_STRONG",
+        "model": "strong-model"
+      }
+    },
+    "l1_models": ["fast"],
+    "l2_models": ["strong", "fast"]
+  }
+}
+```
+
+- L1 `memex digest` runs hourly and writes sessions, `daily_activity` patterns, and `digest_runs` metrics.
+- L2 `memex consolidate` runs daily, consuming new sessions via the `l2_sessions` cursor and applying long-term memory add/update/deprecate operations plus a `daily_digest` pattern.
+- Profiles are tried in order on timeout / 429 / 5xx; L1 falls back to a local heuristic if all fail, and L2 never advances its cursor on LLM failure.
+- Single-endpoint setups can still use `MEMEX_LLM_API_KEY`, `MEMEX_LLM_BASE_URL`, and `MEMEX_LLM_MODEL`.
+
+Install the two lightweight background LaunchAgents (hourly `com.memex.digest-l1` and daily 23:30 `com.memex.digest-l2`, both with a file-lock re-entrancy guard):
+
+```bash
+uv run memex schedule install
+uv run memex schedule status
+uv run memex schedule uninstall
+```
+
+---
+
+## Roadmap
+
+- **Phase 1 (Done)**: Swift daemon (`raw.db`, activity spans, Unix socket + HTTP), Zsh hook, browser extension, Python CLI + MCP server.
+- **Phase 2 (Done)**: Configurable Feishu / DingTalk / Slack visual capture with `ScreenCaptureKit`, dHash dedup, and idle/AC-gated Apple Vision OCR.
+- **Phase 3 (Done)**: Cloud LLM digestion with a five-layer privacy/compaction pipeline, two-tier L1/L2 consolidation, multi-model routing, CJK trigram FTS5 search, `digest_runs` observability, and LaunchAgent scheduling.
 
 ---
 

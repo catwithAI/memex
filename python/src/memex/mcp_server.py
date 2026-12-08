@@ -38,17 +38,26 @@ def _memory_summary(config: Config) -> dict[str, Any]:
             "sessions": 0,
             "memories": 0,
             "patterns": 0,
+            "cursor": 0,
+            "l1_cursor": 0,
+            "l2_cursor": 0,
+            "recent_digest_runs": [],
         }
     store = MemoryStore(config.memory_db_path)
     try:
         counts = store.get_counts()
-        cursor = store.get_cursor()
+        cursor = store.get_cursor("events")
+        l2_cursor = store.get_cursor("l2_sessions")
+        recent_digest_runs = store.get_recent_digest_runs(limit=3)
     finally:
         store.close()
     return {
         "exists": True,
         "path": str(config.memory_db_path),
         "cursor": cursor,
+        "l1_cursor": cursor,
+        "l2_cursor": l2_cursor,
+        "recent_digest_runs": recent_digest_runs,
         **counts,
     }
 
@@ -101,20 +110,52 @@ def search_memories(
     query: str,
     category: str | None = None,
     limit: int = 20,
+    project: str | None = None,
+    start_ts: int | None = None,
+    end_ts: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Search derived long-term memories (preferences, projects, decisions).
+    """Search derived long-term memories and digested sessions.
 
     Args:
-        query: Free-text query.
+        query: Free-text query (CJK substrings supported).
         category: Optional memory category filter.
-        limit: Maximum number of memories to return.
+        limit: Maximum number of memories (and sessions) to return.
+        project: Optional project filter for memories (category/key) and
+            sessions (session project).
+        start_ts: Optional inclusive start, Unix epoch milliseconds. For
+            memories this bounds ``updated_ts``; for sessions it bounds the
+            session ``end_ts``.
+        end_ts: Optional inclusive end, Unix epoch milliseconds. For memories
+            this bounds ``updated_ts``; for sessions it bounds the session
+            ``start_ts``.
     """
     config = _config()
+    if not config.memory_db_path.exists():
+        return []
     store = MemoryStore(config.memory_db_path)
     try:
-        return store.search_memories(query, category=category, limit=limit)
+        memories = store.search_memories(
+            query,
+            category=category,
+            limit=limit,
+            project=project,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+        # Category only applies to long-term memories; when it is set the
+        # caller wants a memory-only answer.
+        if category:
+            return memories
+        sessions = store.search_sessions(
+            query,
+            limit=limit,
+            project=project,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
     finally:
         store.close()
+    return [*memories, *sessions]
 
 
 @mcp.tool()
@@ -132,11 +173,19 @@ def get_behavior_stats(hours: int = 24, group_by: str = "app") -> dict[str, Any]
 
 @mcp.tool()
 def get_status() -> dict[str, Any]:
-    """Return raw dataset status, derived-memory counts, and runtime paths."""
+    """Return raw dataset status, derived-memory counts, and runtime paths.
+
+    Includes L1/L2 digestion cursors plus the most recent digest runs so an AI
+    assistant can inspect compression and model health.
+    """
     config = _config()
+    memory = _memory_summary(config)
     return {
         "raw": _raw_store().get_status(),
-        "memory": _memory_summary(config),
+        "memory": memory,
+        "l1_cursor": memory.get("l1_cursor", memory.get("cursor", 0)),
+        "l2_cursor": memory.get("l2_cursor", 0),
+        "recent_digest_runs": memory.get("recent_digest_runs", []),
         "paths": {
             "data_dir": str(config.data_dir),
             "raw_db": str(config.raw_db_path),
