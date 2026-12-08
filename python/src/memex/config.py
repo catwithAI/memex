@@ -98,6 +98,11 @@ class Config:
         """Path of the optional user configuration file."""
         return self.data_dir / "config.json"
 
+    @property
+    def reports_dir(self) -> Path:
+        """Default directory for optional L2 HTML daily reports."""
+        return self.data_dir / "reports"
+
     def ensure_data_dir(self) -> Path:
         """Create the data directory (and media dir) if missing."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -170,6 +175,20 @@ class DigestionConfig:
     l1_interval_sec: int = 3600
     l2_hour: int = 23
     l2_minute: int = 30
+
+
+@dataclass(slots=True)
+class DailyReportConfig:
+    """Optional HTML daily report generated after a successful L2 run."""
+
+    enabled: bool = False
+    output_dir: Path | None = None
+    template_path: Path | None = None
+
+    def resolved_output_dir(self, config: Config | None = None) -> Path:
+        if self.output_dir is not None:
+            return self.output_dir
+        return (config or load_config()).reports_dir
 
 
 def _as_str(value: Any, default: str = "") -> str:
@@ -350,4 +369,47 @@ def load_digestion_config(
         l1_interval_sec=_as_int(raw.get("l1_interval_sec"), 3600, minimum=1),
         l2_hour=l2_hour,
         l2_minute=l2_minute,
+    )
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off", ""}:
+            return False
+    return default
+
+
+def _as_optional_path(value: Any) -> Path | None:
+    text = _as_str(value)
+    if not text:
+        return None
+    return Path(os.path.expandvars(text)).expanduser()
+
+
+def load_daily_report_config(
+    user_cfg: Mapping[str, Any] | None = None,
+) -> DailyReportConfig:
+    """Read the optional ``daily_report`` setting from ``config.json``.
+
+    Accepts either a boolean shorthand (``"daily_report": true``) or an object
+    ``{"enabled": true, "output_dir": "...", "template_path": "..."}``.
+    Disabled by default so nothing is written unless the user opts in.
+    """
+    base_cfg: Mapping[str, Any] = user_cfg if isinstance(user_cfg, Mapping) else {}
+    raw = base_cfg.get("daily_report")
+    if isinstance(raw, bool):
+        return DailyReportConfig(enabled=raw)
+    if not isinstance(raw, Mapping):
+        return DailyReportConfig(enabled=False)
+    return DailyReportConfig(
+        enabled=_as_bool(raw.get("enabled"), default=False),
+        output_dir=_as_optional_path(raw.get("output_dir")),
+        template_path=_as_optional_path(raw.get("template_path")),
     )
