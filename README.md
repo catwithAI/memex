@@ -1,5 +1,7 @@
 # Memex
 
+**English** | [简体中文](README.zh-CN.md)
+
 A lightweight, IO-friendly, unobtrusive personal activity & memory recorder for macOS — designed **AI-first** so raw behavioral data is structured for AI/MCP consumption rather than manual UI browsing.
 
 ## Architecture

@@ -1,5 +1,7 @@
 # Memex Architecture & Interface Contract
 
+**English** | [简体中文](design.zh-CN.md)
+
 ## 1. Goals & Principles
 
 Memex is a lightweight, IO-friendly, unobtrusive personal activity & memory recorder for macOS.
