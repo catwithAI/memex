@@ -18,10 +18,18 @@ Sources/
     EventBuffer.swift         Thread-safe batching buffer + flush timer
     SpanTracker.swift         In-memory activity span coalescing
     HTTPFraming.swift         Incremental HTTP/1.1 request framing
-    HTTPRouter.swift          /health, OPTIONS/POST /v1/events
+    HTTPRouter.swift          /health, OPTIONS/POST /v1/events, /v1/ocr/flush
     SocketSupport.swift       POSIX socket helpers
     UnixSocketServer.swift    <data_dir>/memex.sock NDJSON ingestion
     HTTPServer.swift          127.0.0.1:<port> ingestion API
+    VisualCaptureConfig.swift Office/IM targets + OCR config (config.json/env/flags)
+    ImageHashing.swift        64-bit dHash + JPEG encoding
+    OCRTextDeduplicator.swift Incremental per-window OCR line dedup
+    PowerAndIdleProbe.swift   IOKit power source + CoreGraphics idle probe
+    VisionOCR.swift           Apple Vision text recognition
+    WindowCapturer.swift      ScreenCaptureKit active-window capture
+    VisualCaptureMonitor.swift Debounced, dHash-deduplicated frame capture
+    OCRWorker.swift           Background OCR + event derivation + image deletion
     Monitors/                 NSWorkspace/AX idle + clipboard monitors
     MemexDaemon.swift         Wires store, buffer, servers, monitors
     Schema.swift              Exact docs/schema.sql embedded
@@ -46,7 +54,7 @@ Runtime files under `MEMEX_DATA_DIR` (default `~/.memex`):
 - `raw.db` — WAL SQLite database (single writer: this daemon)
 - `memex.sock` — NDJSON ingestion socket
 - `daemon.log` — lightweight rotating log
-- `media/` — reserved for Phase 2 visual frames
+- `media/` — deduplicated Office/IM visual frames (`YYYY-MM-DD/<ts>_<seq>.jpg`)
 
 ## Configuration
 
@@ -55,10 +63,45 @@ Runtime files under `MEMEX_DATA_DIR` (default `~/.memex`):
 | `MEMEX_DATA_DIR` | `--data-dir <path>` | `~/.memex` |
 | `MEMEX_HTTP_PORT` | `--http-port <port>` | `41937` |
 | `MEMEX_FLUSH_INTERVAL_SEC` | `--flush-interval <sec>` | `10` |
+| `MEMEX_VISUAL_CAPTURE` | `--no-visual-capture` | enabled |
+| `MEMEX_OCR_ALWAYS` | — | `0` |
 | — | `--no-monitors` | monitors enabled |
 
 Flags win over environment variables. `--help` and `--version` are also
 available. `port 0` asks the kernel for an ephemeral port (handy in tests).
+
+### Visual capture / OCR
+
+`<data_dir>/config.json` may contain an optional `visual_capture` object:
+
+```json
+{
+  "visual_capture": {
+    "enabled": true,
+    "target_apps": {
+      "feishu": ["com.electron.lark", "com.electron.lark.iron", "com.bytedance.lark"],
+      "dingtalk": ["com.alibaba.DingTalkMac", "com.alibaba.DingTalkMac.lite"],
+      "slack": ["com.tinyspeck.slackmacgap"]
+    },
+    "debounce_sec": 1.2,
+    "min_interval_sec": 5.0,
+    "active_heartbeat_sec": 15.0,
+    "dhash_threshold": 4,
+    "jpeg_quality": 0.65,
+    "delete_after_ocr": true,
+    "ocr_idle_threshold_sec": 60.0,
+    "ocr_poll_interval_sec": 30.0,
+    "ocr_batch_size": 4,
+    "ocr_always": false
+  }
+}
+```
+
+The daemon captures the active window of matched apps on focus/title changes
+(after `debounce_sec`) and on active heartbeats, discards near-identical frames
+via a 64-bit dHash, then OCRs pending frames in the background when on AC power
+or idle for `ocr_idle_threshold_sec`. Screen Recording permission is required;
+without it capture is skipped and the denial is logged once.
 
 ## Ingestion
 
@@ -92,9 +135,10 @@ curl -s -X POST http://127.0.0.1:41937/v1/events \
   -d '{"events":[{"source":"terminal","event_type":"cmd_exec","text_content":"git status"}]}'
 ```
 
-- `GET /health` → `200 {"status":"ok","pid":N,"buffered_events":N,"uptime_sec":N}`
+- `GET /health` → `200 {"status":"ok","pid":N,"buffered_events":N,"uptime_sec":N,"media_frames":{...},"visual_capture":{...}}`
 - `OPTIONS /v1/events` → `204` with CORS headers
 - `POST /v1/events` → `202 {"accepted":N}` for a single object or `{"events":[...]}`
+- `POST /v1/ocr/flush` → `200 {"processed":N}` (forces pending OCR now)
 
 ## Monitors
 
@@ -105,6 +149,12 @@ curl -s -X POST http://127.0.0.1:41937/v1/events \
   Focus/title/idle changes close the current span and emit `app_focus` events.
 - **ClipboardMonitor** polls `NSPasteboard.general.changeCount` every 1.5 s and
   emits `clipboard_copy` with text capped at 32 KiB of UTF-8.
+- **VisualCaptureMonitor** (Phase 2) follows workspace focus samples into
+  Feishu/DingTalk/Slack, captures the active window with ScreenCaptureKit, and
+  stores dHash-deduplicated JPEGs as pending `media_frames`.
+- **OCRWorker** (Phase 2) runs Apple Vision on pending frames while on AC power
+  or idle, emits incremental `im` / `screen_ocr` events, and deletes images
+  after OCR (pruning empty date directories).
 
 Pass `--no-monitors` where those macOS APIs are unavailable.
 

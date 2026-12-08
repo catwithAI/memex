@@ -85,7 +85,8 @@ def search_raw(
 
     Args:
         query: Free-text query; FTS5 syntax is sanitized automatically.
-        source: Optional source filter (terminal, browser, system, clipboard, feishu).
+        source: Optional source filter (terminal, browser, system, clipboard,
+            im — Feishu / DingTalk / Slack OCR).
         hours: Optional lookback window in hours.
         limit: Maximum number of events to return.
     """

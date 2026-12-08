@@ -11,17 +11,20 @@ public struct Configuration: Equatable, Sendable {
     public var httpPort: UInt16
     public var flushInterval: TimeInterval
     public var monitorsEnabled: Bool
+    public var visualCapture: VisualCaptureConfig
 
     public init(
         dataDirectory: URL,
         httpPort: UInt16 = Configuration.defaultHTTPPort,
         flushInterval: TimeInterval = Configuration.defaultFlushInterval,
-        monitorsEnabled: Bool = true
+        monitorsEnabled: Bool = true,
+        visualCapture: VisualCaptureConfig = .default
     ) {
         self.dataDirectory = dataDirectory
         self.httpPort = httpPort
         self.flushInterval = flushInterval
         self.monitorsEnabled = monitorsEnabled
+        self.visualCapture = visualCapture
     }
 
     public var databasePath: String {
@@ -53,6 +56,11 @@ public struct Configuration: Equatable, Sendable {
             switch argument {
             case "--no-monitors":
                 monitorsEnabled = false
+                index += 1
+
+            case "--no-visual-capture":
+                // Parsed again by VisualCaptureConfig.load once the data
+                // directory is known; accepted here so the CLI stays coherent.
                 index += 1
 
             case "--data-dir", "--data-directory":
@@ -124,11 +132,18 @@ public struct Configuration: Equatable, Sendable {
             flushInterval = Self.defaultFlushInterval
         }
 
+        let visualCapture = VisualCaptureConfig.load(
+            dataDirectory: URL(fileURLWithPath: expandedDirectory, isDirectory: true),
+            environment: environment,
+            arguments: arguments
+        )
+
         return Configuration(
             dataDirectory: URL(fileURLWithPath: expandedDirectory, isDirectory: true),
             httpPort: port,
             flushInterval: flushInterval,
-            monitorsEnabled: monitorsEnabled
+            monitorsEnabled: monitorsEnabled,
+            visualCapture: visualCapture
         )
     }
 
@@ -141,6 +156,8 @@ public struct Configuration: Equatable, Sendable {
           --http-port <port>        HTTP port on 127.0.0.1 (default: 41937, env MEMEX_HTTP_PORT)
           --flush-interval <sec>    SQLite flush interval (default: 10, env MEMEX_FLUSH_INTERVAL_SEC)
           --no-monitors             Disable NSWorkspace / AX / clipboard monitors
+          --no-visual-capture       Disable Office/IM window capture + OCR
+                                    (env MEMEX_VISUAL_CAPTURE=0, MEMEX_OCR_ALWAYS=1)
           -h, --help                Show this help
           --version                 Show version
         """

@@ -9,19 +9,28 @@ public final class HTTPRouter: @unchecked Sendable {
     private let pid: Int32
     private let startedAt: Date
     private let now: Clock
+    private let store: SQLiteStore?
+    private let visualCapture: VisualCaptureConfig?
+    private let ocrWorker: OCRWorker?
 
     public init(
         buffer: EventBuffer,
         parser: EventParser = EventParser(),
         pid: Int32 = getpid(),
         startedAt: Date = Date(),
-        now: @escaping Clock = { Date() }
+        now: @escaping Clock = { Date() },
+        store: SQLiteStore? = nil,
+        visualCapture: VisualCaptureConfig? = nil,
+        ocrWorker: OCRWorker? = nil
     ) {
         self.buffer = buffer
         self.parser = parser
         self.pid = pid
         self.startedAt = startedAt
         self.now = now
+        self.store = store
+        self.visualCapture = visualCapture
+        self.ocrWorker = ocrWorker
     }
 
     public func handle(_ request: HTTPRequest) -> HTTPResponse {
@@ -45,6 +54,16 @@ public final class HTTPRouter: @unchecked Sendable {
                 return methodNotAllowed(allowed: "POST, OPTIONS")
             }
 
+        case "/v1/ocr/flush":
+            switch request.method {
+            case "OPTIONS":
+                return preflight()
+            case "POST":
+                return flushOCR()
+            default:
+                return methodNotAllowed(allowed: "POST, OPTIONS")
+            }
+
         default:
             return jsonError(status: 404, message: "not found", extraHeaders: corsHeaders())
         }
@@ -54,13 +73,52 @@ public final class HTTPRouter: @unchecked Sendable {
 
     public func health() -> HTTPResponse {
         let uptime = max(0, Int(now().timeIntervalSince(startedAt)))
-        let object: [String: Any] = [
+        var object: [String: Any] = [
             "status": "ok",
             "pid": Int(pid),
             "buffered_events": buffer.bufferedCount,
             "uptime_sec": uptime
         ]
+
+        if let store {
+            let stats = (try? store.mediaFrameStats()) ?? .zero
+            object["media_frames"] = [
+                "total": stats.total,
+                "pending": stats.pending,
+                "done": stats.done,
+                "failed": stats.failed,
+                "expired": stats.expired
+            ]
+        }
+
+        if let visualCapture {
+            object["visual_capture"] = [
+                "enabled": visualCapture.enabled,
+                "target_apps": visualCapture.aliases,
+                "dhash_threshold": visualCapture.dhashThreshold,
+                "delete_after_ocr": visualCapture.deleteAfterOCR,
+                "ocr_always": visualCapture.ocrAlways,
+                "ocr_poll_interval_sec": visualCapture.ocrPollIntervalSec
+            ]
+        }
+
         return HTTPResponse.json(status: 200, object: object, headers: corsHeaders())
+    }
+
+    public func flushOCR() -> HTTPResponse {
+        guard let ocrWorker else {
+            return jsonError(
+                status: 503,
+                message: "visual capture is disabled",
+                extraHeaders: corsHeaders()
+            )
+        }
+        let processed = ocrWorker.processPendingOnce(force: true)
+        return HTTPResponse.json(
+            status: 200,
+            object: ["processed": processed],
+            headers: corsHeaders()
+        )
     }
 
     public func preflight() -> HTTPResponse {

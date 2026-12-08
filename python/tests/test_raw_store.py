@@ -18,11 +18,47 @@ def test_missing_db_is_graceful(tmp_path: Path) -> None:
     assert status["exists"] is False
     assert status["initialized"] is False
     assert status["events"] == 0
+    assert status["media_frames"] == 0
+    assert status["media_frames_by_status"] == {
+        "pending": 0,
+        "done": 0,
+        "failed": 0,
+        "expired": 0,
+    }
     assert status["earliest_ts"] is None
     assert store.get_timeline(BASE_TS, WINDOW_END)["spans"] == []
     assert store.search_raw("git") == []
     assert store.get_events_after(0) == []
     assert store.get_behavior_stats(BASE_TS, WINDOW_END)["groups"] == []
+
+
+def test_status_media_frames_by_status_empty(raw_db) -> None:
+    store = RawStore(raw_db.path)
+    status = store.get_status()
+    assert status["initialized"] is True
+    assert status["media_frames"] == 0
+    assert status["media_frames_by_status"] == {
+        "pending": 0,
+        "done": 0,
+        "failed": 0,
+        "expired": 0,
+    }
+
+
+def test_status_media_frames_by_status(seeded_raw) -> None:
+    seeded_raw.add_media(BASE_TS, ocr_status="done")
+    seeded_raw.add_media(BASE_TS + 1000, ocr_status="failed")
+    seeded_raw.add_media(BASE_TS + 2000, ocr_status="pending", expired=1)
+
+    status = RawStore(seeded_raw.path).get_status()
+    # The integer total stays intact for backward compatibility.
+    assert status["media_frames"] == 4
+    assert status["media_frames_by_status"] == {
+        "pending": 2,
+        "done": 1,
+        "failed": 1,
+        "expired": 1,
+    }
 
 
 def test_status_counts(seeded_raw) -> None:
@@ -111,6 +147,49 @@ def test_search_filters(seeded_raw) -> None:
     assert windowed[0]["payload"]["command"] == "git status"
 
     assert store.search_raw("pytest", start_ts=BASE_TS + 120_000) == []
+
+
+def test_search_im_screen_ocr(seeded_raw) -> None:
+    seeded_raw.add_event(
+        BASE_TS + 10_000,
+        "im",
+        "screen_ocr",
+        app="com.electron.lark",
+        context_key="feishu",
+        text_content="Feishu deploy standup notes",
+        payload={"platform": "feishu", "window_title": "Feishu - Release"},
+    )
+    seeded_raw.add_event(
+        BASE_TS + 20_000,
+        "im",
+        "screen_ocr",
+        app="com.alibaba.DingTalkMac",
+        context_key="dingtalk",
+        text_content="DingTalk deploy approval request",
+        payload={"platform": "dingtalk", "window_title": "DingTalk - Release"},
+    )
+    seeded_raw.add_event(
+        BASE_TS + 30_000,
+        "im",
+        "screen_ocr",
+        app="com.tinyspeck.slackmacgap",
+        context_key="slack",
+        text_content="Slack deploy channel update",
+        payload={"platform": "slack", "window_title": "Slack - #release"},
+    )
+
+    store = RawStore(seeded_raw.path)
+    results = store.search_raw("deploy", source="im")
+    assert len(results) == 3
+    assert {r["source"] for r in results} == {"im"}
+    assert {r["event_type"] for r in results} == {"screen_ocr"}
+    assert {r["payload"]["platform"] for r in results} == {
+        "feishu",
+        "dingtalk",
+        "slack",
+    }
+    assert len(store.search_raw("deploy")) == 3
+    assert store.search_raw("deploy", source="terminal") == []
 
 
 def test_search_sanitizes_operators_and_falls_back(seeded_raw) -> None:

@@ -16,7 +16,7 @@ INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1');
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,                 -- Unix epoch in milliseconds
-    source TEXT NOT NULL,                -- 'system' | 'terminal' | 'browser' | 'feishu' | 'clipboard'
+    source TEXT NOT NULL,                -- 'system' | 'terminal' | 'browser' | 'im' | 'clipboard'
     event_type TEXT NOT NULL,            -- e.g. 'app_focus', 'cmd_exec', 'page_visit', 'page_content', 'clipboard_copy', 'activity_heartbeat', 'screen_ocr', 'input_text'
     app TEXT NOT NULL DEFAULT '',        -- bundle id or app name (e.g. 'com.apple.Terminal', 'com.google.Chrome', 'com.electron.lark')
     context_key TEXT NOT NULL DEFAULT '',-- grouping key: domain, git repo, cwd, or window/chat title
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS activity_spans (
 CREATE INDEX IF NOT EXISTS idx_spans_start_ts ON activity_spans(start_ts);
 CREATE INDEX IF NOT EXISTS idx_spans_app_start ON activity_spans(app, start_ts);
 
--- 3. Visual media frames (reserved for Phase 2: Feishu / visual capture + Apple Vision OCR)
+-- 3. Visual media frames (Phase 2: Office/IM visual capture + Apple Vision OCR)
 CREATE TABLE IF NOT EXISTS media_frames (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,

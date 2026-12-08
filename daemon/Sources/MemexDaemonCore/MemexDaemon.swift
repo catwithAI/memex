@@ -35,6 +35,8 @@ public final class MemexDaemon: @unchecked Sendable {
     private var unixSocketServer: UnixSocketServer?
     private var workspaceMonitor: WorkspaceMonitor?
     private var clipboardMonitor: ClipboardMonitor?
+    private var visualCaptureMonitor: VisualCaptureMonitor?
+    private var ocrWorker: OCRWorker?
 
     public private(set) var httpPort: UInt16 = 0
 
@@ -91,6 +93,32 @@ public final class MemexDaemon: @unchecked Sendable {
         let parser = EventParser()
         let tracker = SpanTracker()
 
+        let visualCaptureActive = configuration.monitorsEnabled
+            && configuration.visualCapture.enabled
+        let visualCaptureMonitor: VisualCaptureMonitor?
+        let ocrWorker: OCRWorker?
+        if visualCaptureActive {
+            visualCaptureMonitor = VisualCaptureMonitor(
+                store: store,
+                config: configuration.visualCapture,
+                dataDirectory: configuration.dataDirectory,
+                capturer: ScreenCaptureWindowCapturer(log: log),
+                log: log
+            )
+            ocrWorker = OCRWorker(
+                store: store,
+                config: configuration.visualCapture,
+                dataDirectory: configuration.dataDirectory,
+                log: log
+            )
+        } else {
+            visualCaptureMonitor = nil
+            ocrWorker = nil
+        }
+
+        var effectiveVisualCapture = configuration.visualCapture
+        effectiveVisualCapture.enabled = visualCaptureActive
+
         var unixSocketServer: UnixSocketServer?
         var httpServer: HTTPServer?
         do {
@@ -109,7 +137,10 @@ public final class MemexDaemon: @unchecked Sendable {
                 buffer: buffer,
                 parser: parser,
                 pid: getpid(),
-                startedAt: startedAt
+                startedAt: startedAt,
+                store: store,
+                visualCapture: effectiveVisualCapture,
+                ocrWorker: ocrWorker
             )
             let http = HTTPServer(
                 port: configuration.httpPort,
@@ -134,7 +165,10 @@ public final class MemexDaemon: @unchecked Sendable {
             let workspace = WorkspaceMonitor(
                 tracker: tracker,
                 buffer: buffer,
-                log: log
+                log: log,
+                onFocusSample: { sample in
+                    visualCaptureMonitor?.handleFocusSample(sample)
+                }
             )
             workspace.start()
             workspaceMonitor = workspace
@@ -142,6 +176,9 @@ public final class MemexDaemon: @unchecked Sendable {
             let clipboard = ClipboardMonitor(buffer: buffer, log: log)
             clipboard.start()
             clipboardMonitor = clipboard
+
+            visualCaptureMonitor?.start()
+            ocrWorker?.start()
         }
 
         lock.lock()
@@ -152,6 +189,8 @@ public final class MemexDaemon: @unchecked Sendable {
         self.httpServer = httpServer
         self.workspaceMonitor = workspaceMonitor
         self.clipboardMonitor = clipboardMonitor
+        self.visualCaptureMonitor = visualCaptureMonitor
+        self.ocrWorker = ocrWorker
         self.httpPort = httpServer?.boundPort ?? configuration.httpPort
         self.isStarted = true
         lock.unlock()
@@ -173,6 +212,8 @@ public final class MemexDaemon: @unchecked Sendable {
         isStopped = true
         let workspaceMonitor = self.workspaceMonitor
         let clipboardMonitor = self.clipboardMonitor
+        let visualCaptureMonitor = self.visualCaptureMonitor
+        let ocrWorker = self.ocrWorker
         let unixSocketServer = self.unixSocketServer
         let httpServer = self.httpServer
         let buffer = self.buffer
@@ -180,8 +221,11 @@ public final class MemexDaemon: @unchecked Sendable {
         lock.unlock()
 
         // The workspace monitor appends its final span here, so it must stop
-        // before the buffer is flushed.
+        // before the buffer is flushed. Visual capture depends on focus
+        // samples, so it stops immediately after.
         workspaceMonitor?.stop()
+        visualCaptureMonitor?.stop()
+        ocrWorker?.stop()
         clipboardMonitor?.stop()
         unixSocketServer?.stop()
         httpServer?.stop()

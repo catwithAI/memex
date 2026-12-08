@@ -62,6 +62,12 @@ class RawStore:
             "events": 0,
             "spans": 0,
             "media_frames": 0,
+            "media_frames_by_status": {
+                "pending": 0,
+                "done": 0,
+                "failed": 0,
+                "expired": 0,
+            },
             "earliest_ts": None,
             "latest_ts": None,
         }
@@ -76,6 +82,7 @@ class RawStore:
                 status["media_frames"] = int(
                     conn.execute("SELECT COUNT(*) FROM media_frames").fetchone()[0]
                 )
+                status["media_frames_by_status"] = self._media_frames_by_status(conn)
                 bounds = conn.execute(
                     """
                     SELECT MIN(ts), MAX(ts) FROM (
@@ -189,7 +196,11 @@ class RawStore:
         end_ts: int | None = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
     ) -> list[dict[str, Any]]:
-        """Full-text search over events, with a graceful ``LIKE`` fallback."""
+        """Full-text search over events, with a graceful ``LIKE`` fallback.
+
+        ``source="im"`` selects OCR text captured from Feishu / DingTalk /
+        Slack chat screens (``screen_ocr`` events).
+        """
         query = (query or "").strip()
         if not query:
             return []
@@ -401,6 +412,25 @@ class RawStore:
         ]
 
     # ------------------------------------------------------------- helpers
+    @staticmethod
+    def _media_frames_by_status(conn: sqlite3.Connection) -> dict[str, int]:
+        """OCR status counts, with ``expired`` tracking the boolean flag."""
+        counts = {"pending": 0, "done": 0, "failed": 0, "expired": 0}
+        rows = conn.execute(
+            "SELECT ocr_status, COUNT(*) FROM media_frames GROUP BY ocr_status"
+        ).fetchall()
+        for ocr_status, count in rows:
+            key = str(ocr_status or "").strip().lower()
+            if key in counts:
+                counts[key] += int(count)
+        counts["expired"] = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN expired != 0 THEN 1 ELSE 0 END), 0) "
+                "FROM media_frames"
+            ).fetchone()[0]
+        )
+        return counts
+
     @staticmethod
     def _overlap_clause(start_ts: int, end_ts: int) -> tuple[str, tuple[int, int]]:
         return ("end_ts >= ? AND start_ts <= ?", (int(start_ts), int(end_ts)))
