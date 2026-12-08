@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Memex Recorder",
+  "version": "0.1.0",
+  "description": "Local-only browser activity recorder that streams page visits and extracted page content to memex-daemon.",
+  "minimum_chrome_version": "110",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:41937/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Memex Recorder",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

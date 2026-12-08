@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Memex Recorder</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #16181d;
+        --panel: #1e2128;
+        --border: #2c303a;
+        --text: #e7e9ee;
+        --dim: #9aa1ae;
+        --accent: #7cc4ff;
+        --ok: #4ade80;
+        --warn: #fbbf24;
+        --off: #f87171;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        width: 288px;
+        margin: 0;
+        padding: 14px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          Helvetica, Arial, sans-serif;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        margin-bottom: 12px;
+      }
+
+      .logo {
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        background: linear-gradient(140deg, #7cc4ff, #8b7cff);
+        color: #10131a;
+        font-weight: 800;
+        font-size: 15px;
+        display: grid;
+        place-items: center;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: 0.2px;
+      }
+
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 4px 11px;
+        margin-bottom: 11px;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 7px 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      }
+
+      .row:last-child {
+        border-bottom: 0;
+      }
+
+      .label {
+        color: var(--dim);
+        flex: 0 0 auto;
+      }
+
+      .value {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--dim);
+        flex: 0 0 auto;
+      }
+
+      .dot.online {
+        background: var(--ok);
+      }
+
+      .dot.offline {
+        background: var(--off);
+      }
+
+      .dot.paused {
+        background: var(--warn);
+      }
+
+      button {
+        width: 100%;
+        padding: 9px 12px;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        background: #262a33;
+        color: var(--text);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      button:hover {
+        background: #2d323d;
+      }
+
+      button[data-paused="false"] {
+        border-color: rgba(251, 191, 36, 0.45);
+      }
+
+      button[data-paused="true"] {
+        border-color: rgba(124, 196, 255, 0.45);
+      }
+
+      .hint {
+        margin: 10px 0 0;
+        color: var(--dim);
+        font-size: 11px;
+        text-align: center;
+      }
+
+      .muted {
+        color: var(--dim);
+        font-weight: 400;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="logo" aria-hidden="true">M</span>
+      <h1>Memex Recorder</h1>
+    </header>
+
+    <div class="panel">
+      <div class="row">
+        <span class="label">Daemon</span>
+        <span class="value" id="daemon"><span class="dot"></span><span>Checking…</span></span>
+      </div>
+      <div class="row">
+        <span class="label">Queue</span>
+        <span class="value" id="queue">0 events</span>
+      </div>
+      <div class="row">
+        <span class="label">Page</span>
+        <span class="value" id="page" title="">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Recording</span>
+        <span class="value" id="recording">Idle</span>
+      </div>
+    </div>
+
+    <button id="toggle" type="button" data-paused="false">Pause recording</button>
+    <p class="hint">Local only · 127.0.0.1:41937</p>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

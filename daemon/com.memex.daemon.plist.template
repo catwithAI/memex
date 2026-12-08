@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Memex daemon LaunchAgent template.
+
+  Install (per-user, no root required):
+
+    1. Build the daemon:
+         cd daemon && swift build -c release
+    2. Copy the executable somewhere stable:
+         mkdir -p ~/Library/Application\ Support/Memex/bin
+         cp .build/release/memex-daemon ~/Library/Application\ Support/Memex/bin/
+    3. Replace the __MEMEX_* placeholders below with absolute paths, then copy:
+         cp com.memex.daemon.plist.template ~/Library/LaunchAgents/com.memex.daemon.plist
+    4. Load / start:
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.memex.daemon.plist
+         launchctl kickstart -k gui/$(id -u)/com.memex.daemon
+    5. Stop / unload:
+         launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.memex.daemon.plist
+
+  Notes:
+  - Grant "Accessibility" to the binary in System Settings > Privacy & Security >
+    Accessibility to enable window-title tracking. Without it the daemon still
+    records app focus, idle state and clipboard.
+  - The daemon is headless; add the --no-monitors argument below for a pure
+    ingestion node.
+  - StandardOut/StandardError are redirected to the same daemon.log file.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.memex.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__MEMEX_BINARY__</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MEMEX_DATA_DIR</key>
+        <string>__MEMEX_DATA_DIR__</string>
+        <key>MEMEX_HTTP_PORT</key>
+        <string>__MEMEX_HTTP_PORT__</string>
+        <key>MEMEX_FLUSH_INTERVAL_SEC</key>
+        <string>__MEMEX_FLUSH_INTERVAL_SEC__</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <key>Nice</key>
+    <integer>5</integer>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>__MEMEX_LOG__</string>
+
+    <key>StandardErrorPath</key>
+    <string>__MEMEX_LOG__</string>
+</dict>
+</plist>
