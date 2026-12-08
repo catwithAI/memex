@@ -110,12 +110,18 @@ Phase 3 通过 `~/.memex/config.json` 中的有序模型 profile 工作：
     },
     "l1_models": ["fast"],
     "l2_models": ["strong", "fast"]
+  },
+  "daily_report": {
+    "enabled": false,
+    "output_dir": "~/.memex/reports",
+    "template_path": ""
   }
 }
 ```
 
 - L1 `memex digest` 每小时运行，写入会话、`daily_activity` 模式与 `digest_runs` 指标。
-- L2 `memex consolidate` 每日运行，通过 `l2_sessions` 游标消费新会话，执行长期记忆 add/update/deprecate 操作并写入 `daily_digest` 模式。
+- L2 `memex consolidate` 每日运行，通过 `l2_sessions` 游标消费新会话，执行长期记忆 add/update/deprecate 操作并写入 `daily_digest` 模式（包含连贯的 `narrative` 今日回顾）。
+- 可选 HTML 日报（`daily_report.enabled: true`，或简写 `"daily_report": true`）：仅在 L2 实际消费了新会话并成功完成时，自动输出离线单文件 `<output_dir>/YYYY-MM-DD.html`（若当天未触发 L2、执行失败或为 `dry-run` 则不生成）。可通过 `template_path` 指定自定义 HTML 模板，支持 `{{date}}`、`{{title}}`、`{{summary}}`、`{{narrative_html}}`、`{{highlights_html}}`、`{{open_questions_html}}`、`{{sessions_html}}`、`{{memories_html}}`、`{{apps_html}}`、`{{report_json}}` 等占位符。
 - profile 按顺序尝试，遇到超时 / 429 / 5xx 自动降级；L1 全部失败时回退本地启发式摘要，L2 在 LLM 失败时不推进游标。
 - 单端点场景仍可使用 `MEMEX_LLM_API_KEY`、`MEMEX_LLM_BASE_URL`、`MEMEX_LLM_MODEL`。
 
@@ -146,7 +152,7 @@ cd daemon && make test
 # Zsh Hook 测试
 ./integrations/zsh/test_zsh_hook.sh
 
-# Python CLI / MCP / Worker（75 个测试）
+# Python CLI / MCP / Worker（236 个测试）
 cd python && uv run pytest -v
 
 # 跨模块端到端集成测试

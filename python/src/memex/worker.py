@@ -29,8 +29,10 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .compaction import CompactedChunk, CompactionConfig, Compactor
 from .config import (
+    DailyReportConfig,
     DigestionConfig,
     load_config,
+    load_daily_report_config,
     load_digestion_config,
     load_llm_config,
     load_user_config,
@@ -39,6 +41,7 @@ from .llm import LLMResponse, ModelRouter
 from .memory_store import MemoryStore
 from .privacy import PrivacyConfig, PrivacyFilter
 from .raw_store import RawStore
+from .report import write_daily_report
 from .util import now_ms, parse_json_object
 
 DEFAULT_CURSOR_NAME = "events"
@@ -223,6 +226,7 @@ class ConsolidationResult:
     error: str = ""
     memory_operations: list[dict[str, Any]] = field(default_factory=list)
     daily_digest: dict[str, Any] = field(default_factory=dict)
+    report_path: str = ""
 
     @property
     def operations(self) -> list[dict[str, Any]]:
@@ -256,6 +260,7 @@ class ConsolidationResult:
             "error": self.error,
             "memory_operations": self.memory_operations,
             "daily_digest": self.daily_digest,
+            "report_path": self.report_path,
         }
 
 
@@ -669,10 +674,23 @@ class RouterSummarizer:
     SYSTEM_PROMPT = (
         "You are Memex, a personal activity memory engine. Summarize one "
         "compacted activity chunk into concise structured JSON with keys: "
-        "title, summary, project, people, decisions, open_questions. Be "
-        "concrete, preserve project names, commands, domains, decisions and "
-        "unresolved questions. Preserve the user's language (Chinese or "
-        "English) exactly as seen in the activity. Return JSON only."
+        "title, summary, project, people, decisions, open_questions.\n"
+        "Focus strictly on what the USER actively worked on or personally "
+        "participated in (coding, terminal commands, debugging, writing, "
+        "configuring, billing/admin tasks, or direct messages they actively "
+        "replied to).\n"
+        "Important filtering rules:\n"
+        "1. IM / group-chat Screen OCR is often passive read-only viewing: "
+        "if the user merely glanced at a group chat without speaking, being "
+        "addressed, or following up in terminal/editor, IGNORE those other "
+        "people's discussions completely — do NOT include them in title, "
+        "summary, project, people, decisions, or open_questions.\n"
+        "2. Routine low-signal browsing (reading tech news, Bing daily quiz/"
+        "rewards, casual scrolling) should be omitted or mentioned in at most "
+        "a few words — never treat them as main work.\n"
+        "3. Keep summary scannable: one short sentence per distinct task. "
+        "Preserve the user's language (Chinese or English) exactly as seen. "
+        "Return JSON only."
     )
 
     def __init__(
@@ -1274,13 +1292,25 @@ class ConsolidationWorker:
         '"category": "project" | "decision" | "person" | "preference" | "habit" '
         '| "open_question", "key": "stable short key", "content": "concise '
         'content", "confidence": 0.0-1.0}], '
-        '"daily_digest": {"title": "...", "summary": "...", '
+        '"daily_digest": {"title": "...", "summary": "one short overview sentence", '
+        '"narrative": ["one concise item per distinct task or topic (1-2 short '
+        'sentences max; never merge multiple unrelated tasks into one paragraph)"], '
         '"highlights": ["..."], "open_questions": ["..."]}}\n'
-        "Rules: use add for new durable facts, update to refine an existing "
-        "memory with the same category+key, and deprecate when a memory is "
-        "contradicted or obsolete. Keep each key short and stable. Preserve "
-        "the user's language (Chinese or English) exactly as seen. Return JSON "
-        "only, with no prose or code fences."
+        "Rules:\n"
+        "1. Focus strictly on the USER's own active workstreams and personal "
+        "tasks. Exclude passive group-chat chatter where the user did not "
+        "participate, and do not store other people's unrelated projects or "
+        "incidents as the user's memories.\n"
+        "2. Omit or briefly mention routine low-value browsing (news reading, "
+        "daily quizzes/check-ins); keep daily_digest.narrative focused on the "
+        "user's real mainlines and unfinished personal tasks (one short item "
+        "per distinct topic).\n"
+        "3. Use add for new durable facts about the user's own projects/"
+        "decisions/preferences/todos, update to refine an existing memory "
+        "with the same category+key, and deprecate when contradicted or "
+        "obsolete. Keep each key short and stable.\n"
+        "4. Preserve the user's language (Chinese or English) exactly as seen. "
+        "Return JSON only, with no prose or code fences."
     )
 
     def __init__(
@@ -1290,6 +1320,7 @@ class ConsolidationWorker:
         router: ModelRouter | None = None,
         cursor_name: str = DEFAULT_L2_CURSOR_NAME,
         lock_timeout: float = LOCK_TIMEOUT_SEC,
+        daily_report_config: DailyReportConfig | None = None,
     ) -> None:
         config = load_config()
         self.config = config
@@ -1297,6 +1328,11 @@ class ConsolidationWorker:
         self.memory = memory_store or MemoryStore(config.memory_db_path)
         self.runtime_dir = _runtime_dir(config, self.memory)
         self.user_config = load_user_config(config.config_path)
+        self.daily_report = (
+            daily_report_config
+            if daily_report_config is not None
+            else load_daily_report_config(self.user_config)
+        )
         self.privacy = PrivacyFilter(
             PrivacyConfig.from_dict(self.user_config.get("privacy"))
         )
@@ -1452,10 +1488,59 @@ class ConsolidationWorker:
                 self._record_run(started_ts, sessions, result)
                 return result
 
+            if self.daily_report.enabled:
+                report_path = self._maybe_write_daily_report(
+                    period_end=period_end,
+                    daily_digest=daily_digest,
+                    sessions=sessions,
+                    operations=operations,
+                    model_used=result.model_used,
+                )
+                if report_path is not None:
+                    result.report_path = str(report_path)
+
             self._record_run(started_ts, sessions, result)
             return result
 
     # ------------------------------------------------------------ internals
+    def _maybe_write_daily_report(
+        self,
+        *,
+        period_end: int,
+        daily_digest: Mapping[str, Any],
+        sessions: Sequence[Mapping[str, Any]],
+        operations: Sequence[Mapping[str, Any]],
+        model_used: str,
+    ) -> Path | None:
+        """Render the optional HTML daily brief after a successful L2 run."""
+        try:
+            day_dt = datetime.fromtimestamp(period_end / 1000)
+            date_label = day_dt.date().isoformat()
+            day_start_dt = day_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            day_start_ms = int(day_start_dt.timestamp() * 1000)
+            day_end_ms = day_start_ms + 24 * 60 * 60 * 1000
+            behavior_stats: Mapping[str, Any] | None = None
+            try:
+                behavior_stats = self.raw.get_behavior_stats(
+                    day_start_ms, day_end_ms, group_by="app"
+                )
+            except Exception:
+                behavior_stats = None
+
+            output_dir = self.daily_report.resolved_output_dir(self.config)
+            return write_daily_report(
+                output_dir=output_dir,
+                date_label=date_label,
+                daily_digest=daily_digest,
+                sessions=sessions,
+                memory_operations=operations,
+                behavior_stats=behavior_stats,
+                model_used=model_used,
+                template_path=self.daily_report.template_path,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"failed to write L2 daily HTML report ({exc})")
+            return None
     def _record_run(
         self,
         started_ts: int,
