@@ -56,8 +56,46 @@ DEFAULT_SCAN_LIMIT = 500
 DEFAULT_L2_LIMIT = 50
 DEFAULT_ACTIVE_MEMORY_LIMIT = 150
 MAX_REFLECTION_EVIDENCE_ITEMS = 35
-MAX_REFLECTION_EVIDENCE_CHARS = 5000
+MAX_REFLECTION_EVIDENCE_CHARS = 6500
 MS_PER_DAY = 24 * 60 * 60 * 1000
+
+_SHELL_PREFIXES = (
+    "docker ",
+    "kubectl ",
+    "grep ",
+    "git ",
+    "ssh ",
+    "curl ",
+    "wget ",
+    "cat ",
+    "tail ",
+    "head ",
+    "ls ",
+    "cd ",
+    "sudo ",
+    "vim ",
+    "python ",
+    "python3 ",
+    "uv ",
+    "npm ",
+    "pnpm ",
+    "root@",
+    "export ",
+)
+_AI_CHAT_CONTEXT_HINTS = (
+    "gemini.google.com",
+    "chatgpt.com",
+    "chat.openai.com",
+    "claude.ai",
+    "deepseek.com",
+    "qianwen",
+    "kimi",
+    "perplexity.ai",
+    "poe.com",
+    "agent.",
+    "feishu.cn",
+    "larksuite.com",
+)
 DEFAULT_SPAN_LIMIT = 500
 MAX_PROMPT_EVENTS = 120
 LOCK_POLL_SEC = 0.05
@@ -1538,25 +1576,41 @@ class ConsolidationWorker:
             return result
 
     # ------------------------------------------------------------ internals
+    @staticmethod
+    def _looks_like_shell_snippet(text: str) -> bool:
+        stripped = text.strip()
+        lowered = stripped.lower()
+        if lowered.startswith(_SHELL_PREFIXES):
+            return True
+        if (" | grep " in lowered or "2>&1" in lowered or "--format " in lowered) and not any(
+            "\u4e00" <= ch <= "\u9fff" for ch in stripped
+        ):
+            return True
+        return False
+
     def _collect_reflection_evidence(
         self, period_start: int, period_end: int
     ) -> list[dict[str, Any]]:
-        """Pull privacy-redacted high-signal raw snippets for L2 reflection."""
+        """Pull privacy-redacted high-signal raw snippets across the full day."""
         try:
             events = self.raw.get_events_between(
                 period_start,
                 period_end,
                 sources=("im", "clipboard", "browser", "terminal"),
-                limit=240,
+                limit=1200,
             )
         except Exception:
             return []
         if not events:
             return []
 
-        items: list[dict[str, Any]] = []
-        seen_texts: set[str] = set()
-        total_chars = 0
+        # Collect candidates with priority tiers so high-signal conversations
+        # and prompts are never crowded out by repetitive shell/log copies.
+        # Tier 0: IM OCR & AI/collab chat pages
+        # Tier 1: Prose clipboard copies (prompts, replies)
+        # Tier 2: Other browser page_content & terminal commands
+        candidates: list[tuple[int, int, dict[str, Any]]] = []
+        seen_keys: dict[str, int] = {}
 
         for event in events:
             source = str(event.get("source") or "")
@@ -1572,11 +1626,13 @@ class ConsolidationWorker:
             if len(raw_text) < 8:
                 continue
 
-            # Skip pure URLs or token-like clipboard strings with no prose signal.
+            # Skip pure URLs, token-like strings, and repetitive shell copies.
             if source == "clipboard":
                 if raw_text.startswith(("http://", "https://")) and " " not in raw_text:
                     continue
                 if " " not in raw_text and len(raw_text) > 40 and raw_text.isascii():
+                    continue
+                if self._looks_like_shell_snippet(raw_text):
                     continue
 
             redacted, _ = self.privacy.redact_text(raw_text)
@@ -1584,31 +1640,82 @@ class ConsolidationWorker:
             if len(cleaned) < 8:
                 continue
 
-            clipped = _clip_text(cleaned, 260)
-            dedupe_key = f"{source}:{clipped[:80]}"
-            if dedupe_key in seen_texts:
-                continue
-            seen_texts.add(dedupe_key)
-
-            if total_chars + len(clipped) > MAX_REFLECTION_EVIDENCE_CHARS:
-                break
-            total_chars += len(clipped)
-
-            ts_ms = int(event.get("ts") or 0)
-            items.append(
-                {
-                    "time": _format_clock(ts_ms) if ts_ms else "",
-                    "source": source,
-                    "context": _clip_text(
-                        event.get("context_key") or event.get("app") or "", 60
-                    ),
-                    "text": clipped,
-                }
+            context = _clip_text(
+                event.get("context_key") or event.get("app") or "", 60
             )
-            if len(items) >= MAX_REFLECTION_EVIDENCE_ITEMS:
-                break
+            ctx_lower = context.lower()
 
-        return items
+            if source == "browser":
+                # Drop browser captures that are just pasted shell one-liners.
+                body_after_title = cleaned.split(" ", 2)[-1] if " " in cleaned else cleaned
+                if self._looks_like_shell_snippet(body_after_title):
+                    continue
+
+            is_ai_or_collab = source == "browser" and any(
+                hint in ctx_lower for hint in _AI_CHAT_CONTEXT_HINTS
+            )
+            if source == "im" or is_ai_or_collab:
+                tier = 0
+                clip_len = 420
+            elif source == "clipboard":
+                tier = 1
+                clip_len = 300
+            else:
+                tier = 2
+                clip_len = 220
+
+            clipped = _clip_text(cleaned, clip_len)
+            # Deduplicate repeated snapshots of the same page/chat; prefer the
+            # longest (most complete) snapshot for a given prefix.
+            dedupe_key = f"{source}:{ctx_lower}:{clipped[:64]}"
+            ts_ms = int(event.get("ts") or 0)
+            entry = {
+                "time": _format_clock(ts_ms) if ts_ms else "",
+                "source": source,
+                "context": context,
+                "text": clipped,
+            }
+            existing_idx = seen_keys.get(dedupe_key)
+            if existing_idx is not None:
+                prev_tier, prev_ts, prev_entry = candidates[existing_idx]
+                if len(clipped) > len(prev_entry["text"]):
+                    candidates[existing_idx] = (min(prev_tier, tier), ts_ms or prev_ts, entry)
+                continue
+
+            seen_keys[dedupe_key] = len(candidates)
+            candidates.append((tier, ts_ms, entry))
+
+        # Sort by priority tier first, then spread across the full day.
+        by_tier: dict[int, list[tuple[int, dict[str, Any]]]] = {0: [], 1: [], 2: []}
+        for tier, ts_ms, entry in candidates:
+            by_tier[tier].append((ts_ms, entry))
+
+        selected: list[tuple[int, dict[str, Any]]] = []
+        total_chars = 0
+        for tier in (0, 1, 2):
+            bucket = by_tier[tier]
+            if not bucket:
+                continue
+            # Evenly stride through the bucket if it exceeds remaining slots.
+            remaining_slots = MAX_REFLECTION_EVIDENCE_ITEMS - len(selected)
+            if remaining_slots <= 0:
+                break
+            if len(bucket) > remaining_slots:
+                step = len(bucket) / remaining_slots
+                sampled = [bucket[int(i * step)] for i in range(remaining_slots)]
+            else:
+                sampled = bucket
+            for ts_ms, entry in sampled:
+                text_len = len(entry["text"])
+                if total_chars + text_len > MAX_REFLECTION_EVIDENCE_CHARS:
+                    continue
+                total_chars += text_len
+                selected.append((ts_ms, entry))
+                if len(selected) >= MAX_REFLECTION_EVIDENCE_ITEMS:
+                    break
+
+        selected.sort(key=lambda pair: pair[0])
+        return [entry for _, entry in selected]
 
     def _maybe_prune_raw(self) -> dict[str, int]:
         """Delete already-digested raw.db data older than ``raw_retention_days``."""
