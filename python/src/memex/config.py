@@ -175,6 +175,7 @@ class DigestionConfig:
     l1_interval_sec: int = 3600
     l2_hour: int = 23
     l2_minute: int = 30
+    raw_retention_days: int = 3
 
 
 @dataclass(slots=True)
@@ -369,6 +370,7 @@ def load_digestion_config(
         l1_interval_sec=_as_int(raw.get("l1_interval_sec"), 3600, minimum=1),
         l2_hour=l2_hour,
         l2_minute=l2_minute,
+        raw_retention_days=_as_int(raw.get("raw_retention_days"), 3, minimum=0),
     )
 
 
