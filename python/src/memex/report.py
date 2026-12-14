@@ -343,6 +343,66 @@ DEFAULT_TEMPLATE = """<!DOCTYPE html>
     }
     .m-key { font-weight: 600; color: #f8fafc; }
     .m-body { color: var(--muted); font-size: 12.5px; }
+    .ref-section {
+      background: linear-gradient(135deg, rgba(251, 113, 133, 0.06), rgba(52, 211, 153, 0.04) 60%, rgba(255, 255, 255, 0.02));
+      border-color: rgba(251, 113, 133, 0.22);
+    }
+    .ref-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 12px;
+    }
+    .ref-card {
+      padding: 15px 16px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.028);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ref-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ref-cat {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+    }
+    .ref-cat.cat-prompt { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.34); }
+    .ref-cat.cat-comm { background: rgba(251, 113, 133, 0.16); color: #fecdd3; border: 1px solid rgba(251, 113, 133, 0.34); }
+    .ref-cat.cat-work { background: rgba(251, 191, 36, 0.16); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.34); }
+    .ref-cat.cat-other { background: rgba(56, 189, 248, 0.14); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.3); }
+    .ref-scene { font-size: 12px; color: var(--muted); }
+    .ref-evidence {
+      margin: 0;
+      padding: 8px 11px;
+      border-left: 2px solid rgba(147, 160, 184, 0.45);
+      background: rgba(255, 255, 255, 0.025);
+      border-radius: 0 8px 8px 0;
+      font-size: 12.5px;
+      color: #cbd5e1;
+    }
+    .ref-block { font-size: 13px; line-height: 1.55; }
+    .ref-label {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      margin-right: 6px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      vertical-align: 1px;
+    }
+    .ref-issue .ref-label { background: rgba(251, 113, 133, 0.18); color: #fda4af; }
+    .ref-issue { color: #ffe4e6; }
+    .ref-suggestion .ref-label { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; }
+    .ref-suggestion { color: #d1fae5; }
     footer {
       margin-top: 22px;
       text-align: center;
@@ -400,6 +460,11 @@ DEFAULT_TEMPLATE = """<!DOCTYPE html>
       <section class="card span-6">
         <div class="card-head"><h2 class="card-title">待解问题 · Open Questions</h2></div>
         <ul id="qList" class="hl-list q"></ul>
+      </section>
+
+      <section class="card span-12 ref-section">
+        <div class="card-head"><h2 class="card-title">今日反思与建议 · Reflections</h2></div>
+        {{reflections_html}}
       </section>
 
       <section class="card span-12">
@@ -638,6 +703,92 @@ def _render_bullets(items: Sequence[str], empty_text: str) -> str:
     return f'<ul class="bullets">\n{lis}\n</ul>'
 
 
+_REFLECTION_CAT_META: dict[str, tuple[str, str]] = {
+    "prompt_clarity": ("Prompt 表达", "cat-prompt"),
+    "communication": ("沟通语气", "cat-comm"),
+    "workflow": ("工作习惯", "cat-work"),
+}
+
+
+def _normalize_reflections(value: Any) -> list[dict[str, str]]:
+    """Coerce L2 ``daily_digest.reflections`` into clean structured dicts."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value:
+        if isinstance(item, Mapping):
+            category = str(item.get("category") or "").strip().lower()
+            scene = str(item.get("scene") or "").strip()
+            evidence = str(item.get("evidence") or "").strip()
+            issue = str(item.get("issue") or "").strip()
+            suggestion = str(item.get("suggestion") or "").strip()
+            if not (issue or suggestion):
+                continue
+            out.append(
+                {
+                    "category": category or "other",
+                    "scene": scene,
+                    "evidence": evidence,
+                    "issue": issue,
+                    "suggestion": suggestion,
+                }
+            )
+        elif isinstance(item, str) and item.strip():
+            out.append(
+                {
+                    "category": "other",
+                    "scene": "",
+                    "evidence": "",
+                    "issue": item.strip(),
+                    "suggestion": "",
+                }
+            )
+    return out
+
+
+def _render_reflections(reflections: Sequence[Mapping[str, Any]]) -> str:
+    items = _normalize_reflections(reflections)
+    if not items:
+        return '<p class="empty">今日暂无需要特别指出的表达或沟通反思。</p>'
+    cards: list[str] = ['<div class="ref-grid">']
+    for item in items:
+        label, cls = _REFLECTION_CAT_META.get(
+            item["category"], ("复盘建议", "cat-other")
+        )
+        scene_html = (
+            f'<span class="ref-scene">{_esc(item["scene"])}</span>'
+            if item["scene"]
+            else ""
+        )
+        evidence_html = (
+            f'<blockquote class="ref-evidence">{_esc(item["evidence"])}</blockquote>'
+            if item["evidence"]
+            else ""
+        )
+        issue_html = (
+            f'<div class="ref-block ref-issue">'
+            f'<span class="ref-label">直指问题</span>{_esc(item["issue"])}'
+            f"</div>"
+            if item["issue"]
+            else ""
+        )
+        suggestion_html = (
+            f'<div class="ref-block ref-suggestion">'
+            f'<span class="ref-label">建设性建议</span>{_esc(item["suggestion"])}'
+            f"</div>"
+            if item["suggestion"]
+            else ""
+        )
+        cards.append(
+            f'<article class="ref-card">'
+            f'<div class="ref-top"><span class="ref-cat {cls}">{_esc(label)}</span>{scene_html}</div>'
+            f"{evidence_html}{issue_html}{suggestion_html}"
+            f"</article>"
+        )
+    cards.append("</div>")
+    return "\n".join(cards)
+
+
 def _render_sessions(sessions: Sequence[Mapping[str, Any]]) -> str:
     if not sessions:
         return '<p class="empty">暂无工作片段。</p>'
@@ -810,6 +961,7 @@ def render_daily_report(
     narrative_items = _split_narrative_items(raw_narrative, summary)
     highlights = _string_list(daily_digest.get("highlights"))
     open_questions = _string_list(daily_digest.get("open_questions"))
+    reflections = _normalize_reflections(daily_digest.get("reflections"))
 
     # Keep the hero lead concise (one short sentence) when summary is long.
     hero_summary = summary
@@ -830,6 +982,7 @@ def render_daily_report(
         "narrative": narrative_items,
         "highlights": highlights,
         "open_questions": open_questions,
+        "reflections": reflections,
         "sessions": list(sessions),
         "memory_operations": list(memory_operations),
         "behavior_stats": cleaned_stats,
@@ -844,6 +997,7 @@ def render_daily_report(
         "narrative_html": _render_narrative(raw_narrative, summary),
         "highlights_html": _render_bullets(highlights, "今日暂无特别标注的亮点。"),
         "open_questions_html": _render_bullets(open_questions, "今日暂无未决问题。"),
+        "reflections_html": _render_reflections(reflections),
         "sessions_html": _render_sessions(sessions),
         "memories_html": _render_memories(memory_operations),
         "apps_html": _render_apps(cleaned_stats),

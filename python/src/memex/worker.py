@@ -55,6 +55,9 @@ DEFAULT_SETTLE_MINUTES = 10
 DEFAULT_SCAN_LIMIT = 500
 DEFAULT_L2_LIMIT = 50
 DEFAULT_ACTIVE_MEMORY_LIMIT = 150
+MAX_REFLECTION_EVIDENCE_ITEMS = 35
+MAX_REFLECTION_EVIDENCE_CHARS = 5000
+MS_PER_DAY = 24 * 60 * 60 * 1000
 DEFAULT_SPAN_LIMIT = 500
 MAX_PROMPT_EVENTS = 120
 LOCK_POLL_SEC = 0.05
@@ -227,6 +230,7 @@ class ConsolidationResult:
     memory_operations: list[dict[str, Any]] = field(default_factory=list)
     daily_digest: dict[str, Any] = field(default_factory=dict)
     report_path: str = ""
+    raw_pruned: dict[str, int] = field(default_factory=dict)
 
     @property
     def operations(self) -> list[dict[str, Any]]:
@@ -261,6 +265,7 @@ class ConsolidationResult:
             "memory_operations": self.memory_operations,
             "daily_digest": self.daily_digest,
             "report_path": self.report_path,
+            "raw_pruned": self.raw_pruned,
         }
 
 
@@ -1284,10 +1289,13 @@ class ConsolidationWorker:
     name = "consolidation"
 
     SYSTEM_PROMPT = (
-        "You are Memex, a long-term personal memory consolidator. You receive "
-        "newly digested sessions and the user's existing active memories. "
-        "Extract durable facts and update the memory graph. Return a single "
-        "JSON object with exactly these keys:\n"
+        "You are Memex, a long-term personal memory consolidator and candid "
+        "daily coach. You receive newly digested sessions, existing active "
+        "memories, and optional privacy-redacted raw_evidence snippets from "
+        "today's actual prompts, IM messages, clipboard, and terminal commands. "
+        "Extract durable facts, update the memory graph, and produce an honest "
+        "daily brief with actionable reflections. Return a single JSON object "
+        "with exactly these keys:\n"
         '{"memory_operations": [{"op": "add" | "update" | "deprecate", '
         '"category": "project" | "decision" | "person" | "preference" | "habit" '
         '| "open_question", "key": "stable short key", "content": "concise '
@@ -1295,7 +1303,12 @@ class ConsolidationWorker:
         '"daily_digest": {"title": "...", "summary": "one short overview sentence", '
         '"narrative": ["one concise item per distinct task or topic (1-2 short '
         'sentences max; never merge multiple unrelated tasks into one paragraph)"], '
-        '"highlights": ["..."], "open_questions": ["..."]}}\n'
+        '"highlights": ["..."], "open_questions": ["..."], '
+        '"reflections": [{"category": "prompt_clarity" | "communication" | "workflow", '
+        '"scene": "time + person/tool/context", '
+        '"evidence": "short exact quote or concrete observed behavior", '
+        '"issue": "direct, candid critique of what was ambiguous, impolite, or inefficient", '
+        '"suggestion": "concrete, constructive rewrite or actionable alternative"}]}}\n'
         "Rules:\n"
         "1. Focus strictly on the USER's own active workstreams and personal "
         "tasks. Exclude passive group-chat chatter where the user did not "
@@ -1309,7 +1322,15 @@ class ConsolidationWorker:
         "decisions/preferences/todos, update to refine an existing memory "
         "with the same category+key, and deprecate when contradicted or "
         "obsolete. Keep each key short and stable.\n"
-        "4. Preserve the user's language (Chinese or English) exactly as seen. "
+        "4. For daily_digest.reflections: be direct and point out real flaws "
+        "first (e.g., vague or ambiguous AI prompts that caused rework, blunt/"
+        "impolite/defensive replies to colleagues or clients, or avoidable "
+        "workflow friction), AND always follow with a concrete, constructive "
+        "rewrite or better approach. Every reflection MUST be grounded in "
+        "concrete evidence from raw_evidence or new_sessions — never invent "
+        "quotes or output generic platitudes. Return 0-4 high-signal items "
+        "(empty list if no solid evidence today).\n"
+        "5. Preserve the user's language (Chinese or English) exactly as seen. "
         "Return JSON only, with no prose or code fences."
     )
 
@@ -1321,6 +1342,7 @@ class ConsolidationWorker:
         cursor_name: str = DEFAULT_L2_CURSOR_NAME,
         lock_timeout: float = LOCK_TIMEOUT_SEC,
         daily_report_config: DailyReportConfig | None = None,
+        digestion_config: DigestionConfig | None = None,
     ) -> None:
         config = load_config()
         self.config = config
@@ -1328,6 +1350,11 @@ class ConsolidationWorker:
         self.memory = memory_store or MemoryStore(config.memory_db_path)
         self.runtime_dir = _runtime_dir(config, self.memory)
         self.user_config = load_user_config(config.config_path)
+        self.digestion = (
+            digestion_config
+            if digestion_config is not None
+            else load_digestion_config(self.user_config)
+        )
         self.daily_report = (
             daily_report_config
             if daily_report_config is not None
@@ -1390,15 +1417,21 @@ class ConsolidationWorker:
             memories = self.memory.list_active_memories(
                 limit=DEFAULT_ACTIVE_MEMORY_LIMIT
             )
+            period_start = min(int(session["start_ts"]) for session in sessions)
+            period_end = max(int(session["end_ts"]) for session in sessions)
+            raw_evidence = self._collect_reflection_evidence(period_start, period_end)
+            prompt_payload: dict[str, Any] = {
+                "new_sessions": [
+                    _session_prompt_item(session) for session in sessions
+                ],
+                "active_memories": [
+                    _memory_prompt_item(memory) for memory in memories
+                ],
+            }
+            if raw_evidence:
+                prompt_payload["raw_evidence"] = raw_evidence
             user_prompt = json.dumps(
-                {
-                    "new_sessions": [
-                        _session_prompt_item(session) for session in sessions
-                    ],
-                    "active_memories": [
-                        _memory_prompt_item(memory) for memory in memories
-                    ],
-                },
+                prompt_payload,
                 ensure_ascii=False,
                 indent=2,
             )
@@ -1434,8 +1467,6 @@ class ConsolidationWorker:
             daily_digest = dict(raw_digest) if isinstance(raw_digest, Mapping) else {}
             session_ids = [int(session["id"]) for session in sessions]
             last_session_id = session_ids[-1]
-            period_start = min(int(session["start_ts"]) for session in sessions)
-            period_end = max(int(session["end_ts"]) for session in sessions)
 
             result = ConsolidationResult(
                 dry_run=dry_run,
@@ -1499,10 +1530,100 @@ class ConsolidationWorker:
                 if report_path is not None:
                     result.report_path = str(report_path)
 
+            pruned = self._maybe_prune_raw()
+            if any(pruned.values()):
+                result.raw_pruned = pruned
+
             self._record_run(started_ts, sessions, result)
             return result
 
     # ------------------------------------------------------------ internals
+    def _collect_reflection_evidence(
+        self, period_start: int, period_end: int
+    ) -> list[dict[str, Any]]:
+        """Pull privacy-redacted high-signal raw snippets for L2 reflection."""
+        try:
+            events = self.raw.get_events_between(
+                period_start,
+                period_end,
+                sources=("im", "clipboard", "browser", "terminal"),
+                limit=240,
+            )
+        except Exception:
+            return []
+        if not events:
+            return []
+
+        items: list[dict[str, Any]] = []
+        seen_texts: set[str] = set()
+        total_chars = 0
+
+        for event in events:
+            source = str(event.get("source") or "")
+            event_type = str(event.get("event_type") or "")
+            if source == "browser" and event_type != "page_content":
+                continue
+
+            raw_text = str(event.get("text_content") or "").strip()
+            if source == "terminal" and not raw_text:
+                payload = event.get("payload")
+                if isinstance(payload, Mapping):
+                    raw_text = str(payload.get("command") or "").strip()
+            if len(raw_text) < 8:
+                continue
+
+            # Skip pure URLs or token-like clipboard strings with no prose signal.
+            if source == "clipboard":
+                if raw_text.startswith(("http://", "https://")) and " " not in raw_text:
+                    continue
+                if " " not in raw_text and len(raw_text) > 40 and raw_text.isascii():
+                    continue
+
+            redacted, _ = self.privacy.redact_text(raw_text)
+            cleaned = " ".join(str(redacted).split())
+            if len(cleaned) < 8:
+                continue
+
+            clipped = _clip_text(cleaned, 260)
+            dedupe_key = f"{source}:{clipped[:80]}"
+            if dedupe_key in seen_texts:
+                continue
+            seen_texts.add(dedupe_key)
+
+            if total_chars + len(clipped) > MAX_REFLECTION_EVIDENCE_CHARS:
+                break
+            total_chars += len(clipped)
+
+            ts_ms = int(event.get("ts") or 0)
+            items.append(
+                {
+                    "time": _format_clock(ts_ms) if ts_ms else "",
+                    "source": source,
+                    "context": _clip_text(
+                        event.get("context_key") or event.get("app") or "", 60
+                    ),
+                    "text": clipped,
+                }
+            )
+            if len(items) >= MAX_REFLECTION_EVIDENCE_ITEMS:
+                break
+
+        return items
+
+    def _maybe_prune_raw(self) -> dict[str, int]:
+        """Delete already-digested raw.db data older than ``raw_retention_days``."""
+        retention_days = int(getattr(self.digestion, "raw_retention_days", 0) or 0)
+        if retention_days <= 0:
+            return {"events": 0, "spans": 0, "media_frames": 0}
+        try:
+            l1_cursor = self.memory.get_cursor(DEFAULT_CURSOR_NAME)
+            if l1_cursor <= 0:
+                return {"events": 0, "spans": 0, "media_frames": 0}
+            cutoff_ts = now_ms() - retention_days * MS_PER_DAY
+            return self.raw.prune_digested_before(cutoff_ts, max_event_id=l1_cursor)
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"failed to prune expired raw.db records ({exc})")
+            return {"events": 0, "spans": 0, "media_frames": 0}
     def _maybe_write_daily_report(
         self,
         *,

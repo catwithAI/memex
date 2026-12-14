@@ -52,6 +52,20 @@ class RawStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _connect_rw(self) -> Iterator[sqlite3.Connection | None]:
+        """Yield a read-write connection for retention pruning, or ``None`` if absent."""
+        if not self.exists:
+            yield None
+            return
+        conn = sqlite3.connect(str(self.db_path), timeout=self.timeout)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            yield conn
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------- status
     def get_status(self) -> dict[str, Any]:
         """Counts and timestamp bounds for the raw dataset."""
@@ -410,6 +424,85 @@ class RawStore:
             {"domain": domain, "count": visits[domain], "dwell_ms": dwell[domain]}
             for domain, _ in visits.most_common(TOP_BEHAVIOR_ITEMS)
         ]
+
+    # -------------------------------------------------------- retention / L2
+    def get_events_between(
+        self,
+        start_ts: int,
+        end_ts: int,
+        *,
+        sources: Sequence[str] | None = None,
+        limit: int = DEFAULT_EVENT_SCAN_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """Return raw events within ``[start_ts, end_ts]``, chronologically."""
+        limit = max(1, int(limit))
+        clauses = ["ts >= ?", "ts <= ?"]
+        params: list[Any] = [int(start_ts), int(end_ts)]
+        clean_sources = [str(s).strip() for s in (sources or ()) if str(s).strip()]
+        if clean_sources:
+            placeholders = ", ".join("?" for _ in clean_sources)
+            clauses.append(f"source IN ({placeholders})")
+            params.extend(clean_sources)
+        where_sql = " AND ".join(clauses)
+        with self.connect() as conn:
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT id, ts, source, event_type, app, context_key,
+                           text_content, payload_json
+                    FROM events
+                    WHERE {where_sql}
+                    ORDER BY ts DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (*params, limit),
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                return []
+        rows.reverse()
+        return [self._event_from_row(row) for row in rows]
+
+    def prune_digested_before(
+        self,
+        cutoff_ts: int,
+        *,
+        max_event_id: int,
+    ) -> dict[str, int]:
+        """Delete already-digested raw data older than ``cutoff_ts``.
+
+        Only deletes events with ``id <= max_event_id`` and ``ts < cutoff_ts``
+        so undigested events are never lost.  Also prunes older ``activity_spans``
+        and completed/expired ``media_frames`` before ``cutoff_ts``.
+        """
+        counts = {"events": 0, "spans": 0, "media_frames": 0}
+        if cutoff_ts <= 0 or max_event_id <= 0 or not self.exists:
+            return counts
+        with self._connect_rw() as conn:
+            if conn is None:
+                return counts
+            try:
+                with conn:
+                    cur = conn.execute(
+                        "DELETE FROM events WHERE id <= ? AND ts < ?",
+                        (int(max_event_id), int(cutoff_ts)),
+                    )
+                    counts["events"] = max(0, int(cur.rowcount or 0))
+                    cur = conn.execute(
+                        "DELETE FROM activity_spans WHERE end_ts < ?",
+                        (int(cutoff_ts),),
+                    )
+                    counts["spans"] = max(0, int(cur.rowcount or 0))
+                    cur = conn.execute(
+                        "DELETE FROM media_frames WHERE ts < ? "
+                        "AND (ocr_status != 'pending' OR expired != 0)",
+                        (int(cutoff_ts),),
+                    )
+                    counts["media_frames"] = max(0, int(cur.rowcount or 0))
+            except sqlite3.DatabaseError:
+                return {"events": 0, "spans": 0, "media_frames": 0}
+        return counts
 
     # ------------------------------------------------------------- helpers
     @staticmethod

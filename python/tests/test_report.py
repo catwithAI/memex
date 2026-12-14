@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import warnings
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from memex.config import DailyReportConfig, load_daily_report_config
+from memex.config import (
+    DailyReportConfig,
+    DigestionConfig,
+    load_daily_report_config,
+    load_digestion_config,
+)
 from memex.llm import LLMResponse, LLMUsage
 from memex.memory_store import MemoryStore
 from memex.raw_store import RawStore
 from memex.report import render_daily_report, write_daily_report
-from memex.worker import ConsolidationWorker
+from memex.util import now_ms
+from memex.worker import ConsolidationWorker, DEFAULT_CURSOR_NAME, MS_PER_DAY
 
 
 class _StubRouter:
@@ -22,6 +29,7 @@ class _StubRouter:
         self.parsed_json = parsed_json or {}
         self.fail = fail
         self.calls: int = 0
+        self.last_user_prompt: str = ""
 
     def available_profiles(self, tier: str) -> list[str]:
         return ["stub"]
@@ -35,6 +43,7 @@ class _StubRouter:
         profile_override: str | None = None,
     ) -> LLMResponse:
         self.calls += 1
+        self.last_user_prompt = user_prompt
         if self.fail:
             raise RuntimeError("upstream 503")
         return LLMResponse(
@@ -330,4 +339,235 @@ def test_l2_does_not_generate_html_when_disabled_or_llm_fails(
     assert failed.report_path == ""
     assert not out_dir.exists()
 
+    memory.close()
+
+
+def _create_raw_db(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            app TEXT NOT NULL DEFAULT '',
+            context_key TEXT NOT NULL DEFAULT '',
+            text_content TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE activity_spans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            duration_sec REAL NOT NULL,
+            app TEXT NOT NULL,
+            app_name TEXT NOT NULL DEFAULT '',
+            window_title TEXT NOT NULL DEFAULT '',
+            context_key TEXT NOT NULL DEFAULT '',
+            is_idle INTEGER NOT NULL DEFAULT 0,
+            input_events INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE media_frames (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            app TEXT NOT NULL,
+            window_title TEXT NOT NULL DEFAULT '',
+            phash TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL DEFAULT '',
+            ocr_text TEXT NOT NULL DEFAULT '',
+            ocr_status TEXT NOT NULL DEFAULT 'pending',
+            expired INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    return conn
+
+
+def test_render_daily_report_reflections_and_xss_escaping() -> None:
+    html_out = render_daily_report(
+        date_label="2026-12-14",
+        daily_digest={
+            "title": "反思日报测试",
+            "summary": "验证反思卡片渲染。",
+            "reflections": [
+                {
+                    "category": "prompt_clarity",
+                    "scene": "10:15 · Gemini",
+                    "evidence": "帮我改一下这个接口 <script>alert(1)</script>",
+                    "issue": "没有说明目标文件、期望返回格式和兼容性约束，导致多轮返工。",
+                    "suggestion": "改写为：修改 report.py 的 render_daily_report，新增 reflections_html 字段并保持旧模板兼容。",
+                },
+                {
+                    "category": "communication",
+                    "scene": "18:25 · 飞书",
+                    "evidence": "连大小写都分不清，就开始指点江山了",
+                    "issue": "情绪化措辞容易激化矛盾，不利于推动方案落地。",
+                    "suggestion": "先肯定安全诉求，再用 OWASP 规范客观解释登录页不宜暴露密码复杂度规则。",
+                },
+            ],
+        },
+        sessions=[],
+    )
+    assert "今日反思与建议" in html_out
+    assert "Prompt 表达" in html_out
+    assert "沟通语气" in html_out
+    assert "直指问题" in html_out
+    assert "建设性建议" in html_out
+    assert "<script>alert(1)</script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+
+    empty_out = render_daily_report(
+        date_label="2026-12-14",
+        daily_digest={"title": "空反思", "summary": "无"},
+        sessions=[],
+    )
+    assert "今日暂无需要特别指出的表达或沟通反思" in empty_out
+
+
+def test_digestion_config_raw_retention_days() -> None:
+    assert load_digestion_config({}).raw_retention_days == 3
+    assert load_digestion_config({"digestion": {"raw_retention_days": 7}}).raw_retention_days == 7
+    assert load_digestion_config({"digestion": {"raw_retention_days": 0}}).raw_retention_days == 0
+
+
+def test_raw_store_prune_digested_before_respects_cursor_and_cutoff(tmp_path: Path) -> None:
+    db_path = tmp_path / "raw.db"
+    conn = _create_raw_db(db_path)
+    now = now_ms()
+    old_ts = now - 4 * MS_PER_DAY
+    recent_ts = now - 1 * MS_PER_DAY
+    with conn:
+        # id=1: old & digested -> MUST be deleted
+        conn.execute(
+            "INSERT INTO events (ts, source, event_type, text_content) VALUES (?, 'im', 'screen_ocr', 'old digested')",
+            (old_ts,),
+        )
+        # id=2: recent & digested -> MUST be kept (within 3 days)
+        conn.execute(
+            "INSERT INTO events (ts, source, event_type, text_content) VALUES (?, 'im', 'screen_ocr', 'recent digested')",
+            (recent_ts,),
+        )
+        # id=3: old & NOT yet digested (id > max_event_id=2) -> MUST be kept
+        conn.execute(
+            "INSERT INTO events (ts, source, event_type, text_content) VALUES (?, 'im', 'screen_ocr', 'old undigested')",
+            (old_ts,),
+        )
+        conn.execute(
+            "INSERT INTO activity_spans (start_ts, end_ts, duration_sec, app) VALUES (?, ?, 60, 'app')",
+            (old_ts - 60000, old_ts),
+        )
+        conn.execute(
+            "INSERT INTO activity_spans (start_ts, end_ts, duration_sec, app) VALUES (?, ?, 60, 'app')",
+            (recent_ts - 60000, recent_ts),
+        )
+        conn.execute(
+            "INSERT INTO media_frames (ts, app, ocr_status, expired) VALUES (?, 'im', 'done', 1)",
+            (old_ts,),
+        )
+        conn.execute(
+            "INSERT INTO media_frames (ts, app, ocr_status, expired) VALUES (?, 'im', 'pending', 0)",
+            (old_ts,),
+        )
+    conn.close()
+
+    raw = RawStore(db_path)
+    pruned = raw.prune_digested_before(now - 3 * MS_PER_DAY, max_event_id=2)
+    assert pruned == {"events": 1, "spans": 1, "media_frames": 1}
+
+    verify = sqlite3.connect(str(db_path))
+    remaining_ids = [row[0] for row in verify.execute("SELECT id FROM events ORDER BY id").fetchall()]
+    assert remaining_ids == [2, 3]
+    assert verify.execute("SELECT COUNT(*) FROM activity_spans").fetchone()[0] == 1
+    assert verify.execute("SELECT ocr_status FROM media_frames").fetchall() == [("pending",)]
+    verify.close()
+
+
+def test_l2_passes_redacted_raw_evidence_and_prunes_after_3_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMEX_DATA_DIR", str(tmp_path))
+    db_path = tmp_path / "raw.db"
+    conn = _create_raw_db(db_path)
+    now = now_ms()
+    old_ts = now - 5 * MS_PER_DAY
+    session_start = now - 60 * 60 * 1000
+    session_end = now - 5 * 60 * 1000
+    with conn:
+        # id=1: 5 days old digested event -> pruned after real L2 run
+        conn.execute(
+            "INSERT INTO events (ts, source, event_type, context_key, text_content) "
+            "VALUES (?, 'clipboard', 'clipboard_copy', 'iterm', 'old prompt from 5 days ago')",
+            (old_ts,),
+        )
+        # id=2: today's event with a secret -> included in raw_evidence (redacted) & kept
+        conn.execute(
+            "INSERT INTO events (ts, source, event_type, context_key, text_content) "
+            "VALUES (?, 'im', 'screen_ocr', 'feishu', '你这个需求太离谱了 sk-1234567890abcdefghij123456')",
+            (session_start + 60_000,),
+        )
+    conn.close()
+
+    raw = RawStore(db_path)
+    memory = MemoryStore(tmp_path / "memory.db")
+    memory.set_cursor(DEFAULT_CURSOR_NAME, 2)
+    memory.insert_session(
+        start_ts=session_start,
+        end_ts=session_end,
+        title="飞书需求讨论",
+        summary="在飞书讨论登录页密码策略需求。",
+        project="blade-oauth",
+        people=[],
+        decisions=[],
+        open_questions=[],
+        source_event_ids=[2],
+    )
+
+    router = _StubRouter(
+        {
+            "memory_operations": [],
+            "daily_digest": {
+                "title": "需求沟通复盘",
+                "summary": "讨论了登录页密码策略。",
+                "reflections": [
+                    {
+                        "category": "communication",
+                        "scene": "飞书沟通",
+                        "evidence": "你这个需求太离谱了",
+                        "issue": "直接否定对方容易引发抵触。",
+                        "suggestion": "改用安全标准解释风险并给出替代方案。",
+                    }
+                ],
+            },
+        }
+    )
+
+    out_dir = tmp_path / "reports"
+    worker = ConsolidationWorker(
+        raw_store=raw,
+        memory_store=memory,
+        router=router,  # type: ignore[arg-type]
+        daily_report_config=DailyReportConfig(enabled=True, output_dir=out_dir),
+        digestion_config=DigestionConfig(raw_retention_days=3),
+    )
+
+    # dry_run must NOT prune raw.db
+    dry = worker.run(dry_run=True)
+    assert dry.status == "ok"
+    assert dry.raw_pruned == {}
+    assert "raw_evidence" in router.last_user_prompt
+    assert "你这个需求太离谱了" in router.last_user_prompt
+    assert "sk-1234567890abcdefghij123456" not in router.last_user_prompt
+
+    # real run writes report with reflections AND prunes 5-day-old digested event
+    real = worker.run(dry_run=False)
+    assert real.status == "ok"
+    assert real.raw_pruned == {"events": 1, "spans": 0, "media_frames": 0}
+    html_text = Path(real.report_path).read_text(encoding="utf-8")
+    assert "直接否定对方容易引发抵触" in html_text
+    assert "改用安全标准解释风险并给出替代方案" in html_text
+
+    verify = sqlite3.connect(str(db_path))
+    assert [r[0] for r in verify.execute("SELECT id FROM events").fetchall()] == [2]
+    verify.close()
     memory.close()
