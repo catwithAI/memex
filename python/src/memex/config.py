@@ -185,6 +185,7 @@ class DailyReportConfig:
     enabled: bool = False
     output_dir: Path | None = None
     template_path: Path | None = None
+    auto_open: bool = False
 
     def resolved_output_dir(self, config: Config | None = None) -> Path:
         if self.output_dir is not None:
@@ -414,4 +415,5 @@ def load_daily_report_config(
         enabled=_as_bool(raw.get("enabled"), default=False),
         output_dir=_as_optional_path(raw.get("output_dir")),
         template_path=_as_optional_path(raw.get("template_path")),
+        auto_open=_as_bool(raw.get("auto_open"), default=False),
     )

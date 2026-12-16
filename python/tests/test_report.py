@@ -571,3 +571,54 @@ def test_l2_passes_redacted_raw_evidence_and_prunes_after_3_days(
     assert [r[0] for r in verify.execute("SELECT id FROM events").fetchall()] == [2]
     verify.close()
     memory.close()
+
+
+def test_daily_report_auto_open_config_and_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMEX_DATA_DIR", str(tmp_path))
+    assert load_daily_report_config({"daily_report": {"enabled": True}}).auto_open is False
+    assert (
+        load_daily_report_config(
+            {"daily_report": {"enabled": True, "auto_open": True}}
+        ).auto_open
+        is True
+    )
+
+    raw = RawStore(tmp_path / "raw.db")
+    memory = MemoryStore(tmp_path / "memory.db")
+    _seed_session(memory)
+
+    opened: list[Path] = []
+    monkeypatch.setattr(
+        ConsolidationWorker,
+        "_open_report_in_browser",
+        staticmethod(lambda path: opened.append(path) or True),
+    )
+
+    router = _StubRouter(
+        {
+            "memory_operations": [],
+            "daily_digest": {"title": "自动打开测试", "summary": "测试 auto_open"},
+        }
+    )
+    out_dir = tmp_path / "reports"
+    worker = ConsolidationWorker(
+        raw_store=raw,
+        memory_store=memory,
+        router=router,  # type: ignore[arg-type]
+        daily_report_config=DailyReportConfig(
+            enabled=True, output_dir=out_dir, auto_open=True
+        ),
+    )
+
+    # dry_run must NOT open
+    worker.run(dry_run=True)
+    assert opened == []
+
+    # real run writes report AND opens it
+    res = worker.run(dry_run=False)
+    assert res.status == "ok"
+    assert len(opened) == 1
+    assert str(opened[0]) == res.report_path
+    memory.close()
