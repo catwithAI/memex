@@ -12,9 +12,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.request
 import warnings
+import webbrowser
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1756,7 +1759,7 @@ class ConsolidationWorker:
                 behavior_stats = None
 
             output_dir = self.daily_report.resolved_output_dir(self.config)
-            return write_daily_report(
+            report_path = write_daily_report(
                 output_dir=output_dir,
                 date_label=date_label,
                 daily_digest=daily_digest,
@@ -1766,9 +1769,28 @@ class ConsolidationWorker:
                 model_used=model_used,
                 template_path=self.daily_report.template_path,
             )
+            if self.daily_report.auto_open:
+                self._open_report_in_browser(report_path)
+            return report_path
         except Exception as exc:  # pragma: no cover - defensive
             warnings.warn(f"failed to write L2 daily HTML report ({exc})")
             return None
+
+    @staticmethod
+    def _open_report_in_browser(report_path: Path) -> bool:
+        """Open the generated HTML report in the user's default browser."""
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(
+                    ["/usr/bin/open", str(report_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            return bool(webbrowser.open(report_path.resolve().as_uri()))
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.warn(f"failed to auto-open L2 daily HTML report ({exc})")
+            return False
     def _record_run(
         self,
         started_ts: int,
