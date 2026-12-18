@@ -7,6 +7,7 @@ injected for unit tests, keeping the core logic network-free.
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import os
@@ -14,7 +15,8 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Mapping
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from .config import LLMConfig, LLMProfile
 
@@ -318,9 +320,16 @@ class ModelRouter:
             return False
         return bool(profile.resolve_api_key(self.env))
 
-    def available_profiles(self, tier: Literal["l1", "l2"]) -> list[LLMProfile]:
+    def available_profiles(self, tier: Literal["l1", "l2", "vlm"]) -> list[LLMProfile]:
         """Profiles for ``tier`` that have a URL, model and resolved API key."""
-        names = self.config.l1_models if tier == "l1" else self.config.l2_models
+        if tier == "l1":
+            names = self.config.l1_models
+        elif tier == "l2":
+            names = self.config.l2_models
+        elif tier == "vlm":
+            names = self.config.vlm_models
+        else:
+            return []
         selected: list[LLMProfile] = []
         seen: set[str] = set()
         for name in names:
@@ -335,7 +344,7 @@ class ModelRouter:
     # ----------------------------------------------------------- completion
     def complete_json(
         self,
-        tier: Literal["l1", "l2"],
+        tier: Literal["l1", "l2", "vlm"],
         system_prompt: str,
         user_prompt: str,
         profile_override: str | None = None,
@@ -343,6 +352,65 @@ class ModelRouter:
         response_format: bool = True,
     ) -> LLMResponse:
         """Return a parsed JSON response from the first healthy profile."""
+        return self._complete_content_json(
+            tier=tier,
+            system_prompt=system_prompt,
+            user_content=user_prompt,
+            profile_override=profile_override,
+            temperature=temperature,
+            response_format=response_format,
+        )
+
+    def complete_vision_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        image_paths: Sequence[str | Path],
+        tier: Literal["vlm", "l1", "l2"] = "vlm",
+        profile_override: str | None = None,
+        temperature: float = 0.0,
+        response_format: bool = True,
+    ) -> LLMResponse:
+        """Send text + JPEG/PNG screenshots as OpenAI-compatible multimodal content."""
+        parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        for raw_path in image_paths:
+            path = Path(raw_path)
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError:
+                continue
+            if not raw_bytes:
+                continue
+            mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+            encoded = base64.b64encode(raw_bytes).decode("ascii")
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                }
+            )
+        if len(parts) == 1:
+            raise LLMResponseError("no readable images provided for vision request")
+        return self._complete_content_json(
+            tier=tier,
+            system_prompt=system_prompt,
+            user_content=parts,
+            profile_override=profile_override,
+            temperature=temperature,
+            response_format=response_format,
+        )
+
+    def _complete_content_json(
+        self,
+        *,
+        tier: Literal["l1", "l2", "vlm"],
+        system_prompt: str,
+        user_content: Any,
+        profile_override: str | None = None,
+        temperature: float = 0.0,
+        response_format: bool = True,
+    ) -> LLMResponse:
         errors: list[str] = []
         if profile_override:
             profile = self.config.profiles.get(profile_override)
@@ -358,7 +426,7 @@ class ModelRouter:
                 )
             profiles = [profile]
         else:
-            if tier not in ("l1", "l2"):
+            if tier not in ("l1", "l2", "vlm"):
                 raise ValueError(f"unknown model tier {tier!r}")
             profiles = self.available_profiles(tier)
             if not profiles:
@@ -371,7 +439,7 @@ class ModelRouter:
                 return self._complete_with_profile(
                     profile,
                     system_prompt=system_prompt,
-                    user_prompt=user_prompt,
+                    user_prompt=user_content,
                     temperature=temperature,
                     response_format=response_format,
                 )
@@ -388,7 +456,7 @@ class ModelRouter:
         profile: LLMProfile,
         *,
         system_prompt: str,
-        user_prompt: str,
+        user_prompt: Any,
         temperature: float,
         response_format: bool,
     ) -> LLMResponse:

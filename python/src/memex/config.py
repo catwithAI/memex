@@ -162,6 +162,7 @@ class LLMConfig:
     profiles: dict[str, LLMProfile] = field(default_factory=dict)
     l1_models: tuple[str, ...] = ()
     l2_models: tuple[str, ...] = ()
+    vlm_models: tuple[str, ...] = ()
     default_timeout: float = DEFAULT_LLM_TIMEOUT
 
 
@@ -191,6 +192,41 @@ class DailyReportConfig:
         if self.output_dir is not None:
             return self.output_dir
         return (config or load_config()).reports_dir
+
+
+@dataclass(slots=True)
+class ContextConfig:
+    """Optional user role and test/evaluation environment hints for L1/L2."""
+
+    user_context: str = ""
+    test_hosts: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.user_context and not self.test_hosts
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if self.user_context:
+            data["user_context"] = self.user_context
+        if self.test_hosts:
+            data["test_hosts"] = list(self.test_hosts)
+        return data
+
+    def format_prompt_block(self) -> str:
+        if self.is_empty:
+            return ""
+        lines = ["User & environment context:"]
+        if self.user_context:
+            lines.append(f"- User focus/role: {self.user_context}")
+        if self.test_hosts:
+            hosts = ", ".join(self.test_hosts)
+            lines.append(
+                "- Development/test/evaluation hosts (activity on these hosts "
+                "is usually testing, debugging, or running benchmark/eval "
+                f"cases rather than the user's real business tasks): {hosts}"
+            )
+        return "\n".join(lines)
 
 
 def _as_str(value: Any, default: str = "") -> str:
@@ -333,6 +369,7 @@ def load_llm_config(
 
     l1_models = _as_name_tuple(raw_llm.get("l1_models"))
     l2_models = _as_name_tuple(raw_llm.get("l2_models"))
+    vlm_models = _as_name_tuple(raw_llm.get("vlm_models"))
     if not l1_models:
         l1_models = tuple(profiles)
     if not l2_models:
@@ -346,6 +383,7 @@ def load_llm_config(
         profiles=profiles,
         l1_models=l1_models,
         l2_models=l2_models,
+        vlm_models=vlm_models,
         default_timeout=default_timeout,
     )
 
@@ -416,4 +454,73 @@ def load_daily_report_config(
         output_dir=_as_optional_path(raw.get("output_dir")),
         template_path=_as_optional_path(raw.get("template_path")),
         auto_open=_as_bool(raw.get("auto_open"), default=False),
+    )
+
+
+def load_context_config(
+    user_cfg: Mapping[str, Any] | None = None,
+) -> ContextConfig:
+    """Read optional ``context`` hints (``user_context``, ``test_hosts``).
+
+    Accepts either a nested ``{"context": {"user_context": ..., "test_hosts": [...]}}``
+    object or top-level ``user_context`` / ``test_hosts`` keys in ``config.json``.
+    """
+    base_cfg: Mapping[str, Any] = user_cfg if isinstance(user_cfg, Mapping) else {}
+    raw = base_cfg.get("context")
+    section: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    user_context = _as_str(section.get("user_context")) or _as_str(
+        base_cfg.get("user_context")
+    )
+    test_hosts = _as_name_tuple(section.get("test_hosts")) or _as_name_tuple(
+        base_cfg.get("test_hosts")
+    )
+    return ContextConfig(user_context=user_context, test_hosts=test_hosts)
+
+
+@dataclass(slots=True)
+class VisualCaptureSettings:
+    """Python-side view of ``visual_capture`` in ``config.json``."""
+
+    enabled: bool = True
+    mode: str = "ax_ocr"  # "ax_ocr" | "vlm" | "hybrid"
+    vlm_max_frames_per_chunk: int = 4
+    vlm_delete_after_digest: bool = True
+
+    @property
+    def uses_vlm(self) -> bool:
+        return self.enabled and self.mode in ("vlm", "hybrid")
+
+
+def load_visual_capture_config(
+    user_cfg: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> VisualCaptureSettings:
+    """Read ``visual_capture`` mode and VLM consumption settings."""
+    env = os.environ if env is None else env
+    base_cfg: Mapping[str, Any] = user_cfg if isinstance(user_cfg, Mapping) else {}
+    raw = base_cfg.get("visual_capture")
+    section: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+
+    enabled = _as_bool(section.get("enabled"), default=True)
+    if (env.get("MEMEX_VISUAL_CAPTURE") or "").strip():
+        enabled = _as_bool(env.get("MEMEX_VISUAL_CAPTURE"), default=enabled)
+
+    raw_mode = _as_str(env.get("MEMEX_VISUAL_MODE")) or _as_str(section.get("mode"))
+    lowered = raw_mode.lower()
+    if lowered in ("vlm", "vision", "dayflow"):
+        mode = "vlm"
+    elif lowered in ("hybrid", "both"):
+        mode = "hybrid"
+    else:
+        mode = "ax_ocr"
+
+    return VisualCaptureSettings(
+        enabled=enabled,
+        mode=mode,
+        vlm_max_frames_per_chunk=_as_int(
+            section.get("vlm_max_frames_per_chunk"), 4, minimum=1
+        ),
+        vlm_delete_after_digest=_as_bool(
+            section.get("vlm_delete_after_digest"), default=True
+        ),
     )

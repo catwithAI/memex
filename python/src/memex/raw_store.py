@@ -496,13 +496,90 @@ class RawStore:
                     counts["spans"] = max(0, int(cur.rowcount or 0))
                     cur = conn.execute(
                         "DELETE FROM media_frames WHERE ts < ? "
-                        "AND (ocr_status != 'pending' OR expired != 0)",
+                        "AND (ocr_status NOT IN ('pending', 'pending_vlm') OR expired != 0)",
                         (int(cutoff_ts),),
                     )
                     counts["media_frames"] = max(0, int(cur.rowcount or 0))
             except sqlite3.DatabaseError:
                 return {"events": 0, "spans": 0, "media_frames": 0}
         return counts
+
+    def get_pending_vlm_frames(
+        self,
+        start_ts: int,
+        end_ts: int,
+        *,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        """Return ``pending_vlm`` keyframes captured within ``[start_ts, end_ts]``."""
+        if not self.exists:
+            return []
+        with self.connect() as conn:
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    "SELECT id, ts, app, window_title, phash, file_path "
+                    "FROM media_frames "
+                    "WHERE ocr_status = 'pending_vlm' AND ts >= ? AND ts <= ? "
+                    "ORDER BY ts ASC LIMIT ?",
+                    (int(start_ts), int(end_ts), max(1, int(limit))),
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                return []
+        return [
+            {
+                "id": int(row["id"]),
+                "ts": int(row["ts"]),
+                "app": str(row["app"] or ""),
+                "window_title": str(row["window_title"] or ""),
+                "phash": str(row["phash"] or ""),
+                "file_path": str(row["file_path"] or ""),
+            }
+            for row in rows
+        ]
+
+    def mark_vlm_frames_done(
+        self,
+        frame_ids: Sequence[int],
+        *,
+        summary: str = "",
+        delete_files: bool = True,
+    ) -> int:
+        """Mark ``pending_vlm`` frames as processed and optionally delete their JPEGs."""
+        ids = [int(fid) for fid in frame_ids if int(fid) > 0]
+        if not ids or not self.exists:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect_rw() as conn:
+            if conn is None:
+                return 0
+            try:
+                paths: list[str] = []
+                if delete_files:
+                    rows = conn.execute(
+                        f"SELECT file_path FROM media_frames WHERE id IN ({placeholders})",
+                        ids,
+                    ).fetchall()
+                    paths = [str(row["file_path"] or "") for row in rows if row["file_path"]]
+                with conn:
+                    cur = conn.execute(
+                        f"UPDATE media_frames SET ocr_status = 'vlm_done', "
+                        f"ocr_text = CASE WHEN ocr_text = '' THEN ? ELSE ocr_text END, "
+                        f"expired = CASE WHEN ? THEN 1 ELSE expired END "
+                        f"WHERE id IN ({placeholders})",
+                        [summary[:2000], 1 if delete_files else 0, *ids],
+                    )
+                    updated = max(0, int(cur.rowcount or 0))
+            except sqlite3.DatabaseError:
+                return 0
+        if delete_files:
+            for raw_path in paths:
+                try:
+                    Path(raw_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return updated
 
     # ------------------------------------------------------------- helpers
     @staticmethod

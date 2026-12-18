@@ -3,7 +3,9 @@ from pathlib import Path
 from memex.config import (
     DEFAULT_HTTP_PORT,
     Config,
+    ContextConfig,
     load_config,
+    load_context_config,
     resolve_data_dir,
     resolve_http_port,
 )
@@ -42,3 +44,34 @@ def test_ensure_data_dir(tmp_path: Path) -> None:
     config.ensure_data_dir()
     assert config.data_dir.is_dir()
     assert config.media_dir.is_dir()
+
+
+def test_load_context_config() -> None:
+    empty = load_context_config({})
+    assert empty == ContextConfig()
+    assert empty.is_empty
+    assert empty.format_prompt_block() == ""
+    assert empty.to_prompt_dict() == {}
+
+    nested = load_context_config(
+        {
+            "context": {
+                "user_context": "  Blade Agent & model eval engineering  ",
+                "test_hosts": ["192.168.130.8", "192.168.130.8", "localhost:8000"],
+            }
+        }
+    )
+    assert nested.user_context == "Blade Agent & model eval engineering"
+    assert nested.test_hosts == ("192.168.130.8", "localhost:8000")
+    assert not nested.is_empty
+    assert "192.168.130.8" in nested.format_prompt_block()
+    assert nested.to_prompt_dict() == {
+        "user_context": "Blade Agent & model eval engineering",
+        "test_hosts": ["192.168.130.8", "localhost:8000"],
+    }
+
+    top_level = load_context_config(
+        {"user_context": "Platform dev", "test_hosts": "192.168.130.8"}
+    )
+    assert top_level.user_context == "Platform dev"
+    assert top_level.test_hosts == ("192.168.130.8",)

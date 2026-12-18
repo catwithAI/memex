@@ -121,7 +121,7 @@ import Testing
         monitor.start()
         defer { monitor.stop() }
 
-        monitor.handleFocusSample(sample("com.apple.Terminal", title: "zsh"))
+        monitor.handleFocusSample(sample("com.apple.TextEdit", title: "notes"))
         Thread.sleep(forTimeInterval: 0.15)
         #expect(monitor.savedFrameCount == 0)
         #expect(try fixture.store.mediaFrameCount() == 0)
@@ -173,5 +173,80 @@ import Testing
         #expect(sample.windowTitle == "general")
         #expect(sample.idleSeconds == 12.5)
         #expect(!sample.isIdle)
+    }
+
+    @Test func axFastPathEmitsAxTextEventWithoutScreenshot() throws {
+        let fixture = try StoreFixture()
+        var config = makeConfig()
+        config.mode = .axOcr
+        config.axEnabled = true
+        let monitor = VisualCaptureMonitor(
+            store: fixture.store,
+            config: config,
+            dataDirectory: fixture.directory,
+            capturer: ClosureWindowCapturer { _ in nil },
+            axExtractor: ClosureAccessibilityTextExtractor { _ in
+                (title: "Product Chat", lines: ["Ship PR #5304 today"])
+            },
+            now: { 10_000 }
+        )
+        monitor.start()
+        defer { monitor.stop() }
+
+        monitor.handleFocusSample(sample("com.electron.lark", title: "Feishu"))
+        #expect(TestSupport.waitUntil(timeout: 2.0) { (try? fixture.store.eventCount()) == 1 })
+        let events = try fixture.store.recentEvents(limit: 5)
+        #expect(events.first?.eventType == "ax_text")
+        #expect(events.first?.textContent.contains("Ship PR #5304 today") == true)
+        #expect(try fixture.store.mediaFrameCount() == 0)
+    }
+
+    @Test func vlmModeQueuesPendingVLMKeyframes() throws {
+        let fixture = try StoreFixture()
+        let image = try solidImage(gray: 0.4)
+        var config = makeConfig()
+        config.mode = .vlm
+        config.vlmIntervalSec = 1.0
+        config.vlmMaxWidth = 800
+        let monitor = VisualCaptureMonitor(
+            store: fixture.store,
+            config: config,
+            dataDirectory: fixture.directory,
+            capturer: ClosureWindowCapturer { _ in image },
+            axExtractor: ClosureAccessibilityTextExtractor { _ in nil },
+            now: { 20_000 }
+        )
+        monitor.start()
+        defer { monitor.stop() }
+
+        monitor.handleFocusSample(sample("com.googlecode.iterm2", title: "agy — blade-agent"))
+        #expect(TestSupport.waitUntil(timeout: 2.0) { (try? fixture.store.mediaFrameCount()) == 1 })
+        let frames = try fixture.store.recentMediaFrames(limit: 5)
+        #expect(frames.first?.ocrStatus == "pending_vlm")
+        // OCRWorker only picks up 'pending', so pending_vlm stays untouched.
+        #expect(try fixture.store.pendingMediaFrames(limit: 5).isEmpty)
+    }
+
+    @Test func hybridModeCapturesTerminalROIAndVLMKeyframes() throws {
+        let fixture = try StoreFixture()
+        let image = try solidImage(gray: 0.5)
+        var config = makeConfig()
+        config.mode = .hybrid
+        config.vlmIntervalSec = 1.0
+        let monitor = VisualCaptureMonitor(
+            store: fixture.store,
+            config: config,
+            dataDirectory: fixture.directory,
+            capturer: ClosureWindowCapturer { _ in image },
+            axExtractor: ClosureAccessibilityTextExtractor { _ in nil },
+            now: { 30_000 }
+        )
+        monitor.start()
+        defer { monitor.stop() }
+
+        monitor.handleFocusSample(sample("com.googlecode.iterm2", title: "tab-1"))
+        #expect(TestSupport.waitUntil(timeout: 2.0) { (try? fixture.store.mediaFrameCount()) == 2 })
+        let statuses = Set(try fixture.store.recentMediaFrames(limit: 5).map(\.ocrStatus))
+        #expect(statuses == ["pending", "pending_vlm"])
     }
 }

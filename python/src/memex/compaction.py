@@ -47,12 +47,14 @@ class CompactionConfig:
 
     max_token_budget: int = 3500
     max_page_content_chars: int = 550
+    max_test_host_page_chars: int = 150
     max_im_group_chars: int = 1800
     max_clipboard_chars: int = 240
     min_span_duration_sec: float = 3.0
     min_clipboard_chars: int = 4
     # Mixed CJK/EN heuristic; 3500 tokens ~= 10500 chars.
     chars_per_token: float = 3.0
+    test_hosts: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> "CompactionConfig":
@@ -63,6 +65,7 @@ class CompactionConfig:
         for key in (
             "max_token_budget",
             "max_page_content_chars",
+            "max_test_host_page_chars",
             "max_im_group_chars",
             "max_clipboard_chars",
             "min_clipboard_chars",
@@ -70,6 +73,13 @@ class CompactionConfig:
             values[key] = _coerce_int(data.get(key), getattr(defaults, key))
         for key in ("min_span_duration_sec", "chars_per_token"):
             values[key] = _coerce_float(data.get(key), getattr(defaults, key))
+        raw_hosts = data.get("test_hosts")
+        if isinstance(raw_hosts, str):
+            raw_hosts = [raw_hosts]
+        if isinstance(raw_hosts, Sequence):
+            values["test_hosts"] = tuple(
+                str(h).strip().lower() for h in raw_hosts if str(h).strip()
+            )
         return cls(**values)
 
     @property
@@ -845,12 +855,26 @@ class Compactor:
 
         items: list[dict[str, Any]] = []
         haystacks: list[str] = []
+        test_hosts = {h.lower() for h in self.config.test_hosts if h}
         for entry in entries.values():
             if entry["visits"] <= 0:
                 entry["visits"] = 1
-            excerpt = _clean_page_content(
-                "\n".join(entry["contents"]), self.config.max_page_content_chars
+            domain_lc = str(entry["domain"] or "").lower()
+            is_test_host = bool(
+                domain_lc
+                and any(
+                    domain_lc == host
+                    or domain_lc.startswith(host + ":")
+                    or host.startswith(domain_lc + ":")
+                    for host in test_hosts
+                )
             )
+            char_limit = (
+                self.config.max_test_host_page_chars
+                if is_test_host
+                else self.config.max_page_content_chars
+            )
+            excerpt = _clean_page_content("\n".join(entry["contents"]), char_limit)
             entry["excerpt"] = excerpt
             items.append(
                 {
@@ -877,6 +901,26 @@ class Compactor:
             if _event_source(event) != "terminal":
                 continue
             payload = _payload(event)
+            etype = _event_type(event)
+            if etype in ("screen_ocr", "ax_text"):
+                snippet = " ".join(str(event.get("text_content") or "").split())
+                if not snippet:
+                    continue
+                if len(snippet) > 300:
+                    snippet = snippet[:299].rstrip() + "…"
+                label = f"[input] {snippet}"
+                items.append(
+                    {
+                        "command": label,
+                        "base": "[input]",
+                        "count": 1,
+                        "exit": None,
+                        "last_exit": None,
+                        "preserved": True,
+                    }
+                )
+                haystacks.append(_norm_text(snippet))
+                continue
             command = " ".join(
                 str(payload.get("command") or event.get("text_content") or "").split()
             )
@@ -919,7 +963,11 @@ class Compactor:
     ) -> list[dict[str, Any]]:
         groups: "OrderedDict[tuple[str, str], dict[str, Any]]" = OrderedDict()
         for event in events:
-            if not (_event_source(event) == "im" or _event_type(event) == "screen_ocr"):
+            source = _event_source(event)
+            etype = _event_type(event)
+            if source == "terminal":
+                continue
+            if not (source == "im" or etype in ("screen_ocr", "ax_text")):
                 continue
             payload = _payload(event)
             app = str(payload.get("app_name") or event.get("app") or "").strip()
