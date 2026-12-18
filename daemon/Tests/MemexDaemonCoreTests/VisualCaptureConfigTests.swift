@@ -27,14 +27,19 @@ import Testing
         #expect(config.ocrBatchSize == 4)
         #expect(!config.ocrAlways)
 
-        #expect(config.aliases == ["dingtalk", "feishu", "slack"])
+        #expect(config.mode == .axOcr)
+        #expect(config.axEnabled)
+        #expect(config.aliases == ["dingtalk", "feishu", "slack", "terminal"])
         #expect(config.matchApp(bundleID: "com.electron.lark") == "feishu")
         #expect(config.matchApp(bundleID: "com.electron.lark.iron") == "feishu")
         #expect(config.matchApp(bundleID: "com.bytedance.lark") == "feishu")
         #expect(config.matchApp(bundleID: "com.alibaba.DingTalkMac") == "dingtalk")
         #expect(config.matchApp(bundleID: "com.alibaba.DingTalkMac.lite") == "dingtalk")
         #expect(config.matchApp(bundleID: "com.tinyspeck.slackmacgap") == "slack")
-        #expect(config.matchApp(bundleID: "com.apple.Terminal") == nil)
+        #expect(config.matchApp(bundleID: "com.apple.Terminal") == "terminal")
+        #expect(config.matchApp(bundleID: "com.googlecode.iterm2") == "terminal")
+        #expect(config.cropRects["terminal"] == VisualCaptureConfig.defaultCropRects["terminal"])
+        #expect(config.matchApp(bundleID: "com.apple.TextEdit") == nil)
         #expect(config.matchApp(bundleID: "") == nil)
     }
 
@@ -47,6 +52,14 @@ import Testing
             {
               "visual_capture": {
                 "enabled": false,
+                "mode": "hybrid",
+                "ax_enabled": false,
+                "vlm_interval_sec": 45.0,
+                "vlm_max_width": 960,
+                "roi_probe_interval_sec": 1.5,
+                "crop_rects": {
+                  "terminal": {"x": 0.0, "y": 0.75, "w": 1.0, "h": 0.25}
+                },
                 "target_apps": {
                   "custom": ["com.example.chat", "com.example.chat", ""]
                 },
@@ -73,6 +86,12 @@ import Testing
         )
 
         #expect(!config.enabled)
+        #expect(config.mode == .hybrid)
+        #expect(!config.axEnabled)
+        #expect(abs(config.vlmIntervalSec - 45.0) < 0.0001)
+        #expect(config.vlmMaxWidth == 960)
+        #expect(abs(config.roiProbeIntervalSec - 1.5) < 0.0001)
+        #expect(config.cropRects["terminal"] == CropRect(x: 0.0, y: 0.75, width: 1.0, height: 0.25))
         #expect(config.targetApps == ["custom": ["com.example.chat"]])
         #expect(config.matchApp(bundleID: "com.example.chat") == "custom")
         #expect(config.matchApp(bundleID: "com.electron.lark") == nil)

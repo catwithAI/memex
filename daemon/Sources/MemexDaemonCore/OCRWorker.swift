@@ -150,9 +150,11 @@ public final class OCRWorker: @unchecked Sendable {
                     "window_title": frame.windowTitle,
                     "char_count": newText.count
                 ])
+                let matchedAlias = config.matchApp(bundleID: frame.app)
+                let eventSource = matchedAlias == "terminal" ? "terminal" : "im"
                 event = RawEvent(
                     ts: frame.ts,
-                    source: "im",
+                    source: eventSource,
                     eventType: "screen_ocr",
                     app: frame.app,
                     contextKey: frame.windowTitle,

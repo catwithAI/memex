@@ -32,13 +32,17 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .compaction import CompactedChunk, CompactionConfig, Compactor
 from .config import (
+    ContextConfig,
     DailyReportConfig,
     DigestionConfig,
+    VisualCaptureSettings,
     load_config,
+    load_context_config,
     load_daily_report_config,
     load_digestion_config,
     load_llm_config,
     load_user_config,
+    load_visual_capture_config,
 )
 from .llm import LLMResponse, ModelRouter
 from .memory_store import MemoryStore
@@ -731,10 +735,21 @@ class RouterSummarizer:
         "addressed, or following up in terminal/editor, IGNORE those other "
         "people's discussions completely — do NOT include them in title, "
         "summary, project, people, decisions, or open_questions.\n"
-        "2. Routine low-signal browsing (reading tech news, Bing daily quiz/"
+        "2. Distinguish meta-work (developing, debugging, or evaluating an "
+        "AI agent, miniapp, or benchmark suite) from sample/test-case content "
+        "displayed inside a test or Agent UI (such as standardized prompts "
+        "reading inputs/... and writing output/..., fictional company names, "
+        "or mock business tasks like contract review, shift scheduling, PPT "
+        "generation, retail analytics, or standalone coding puzzles). When "
+        "activity occurs on configured test/evaluation hosts or alongside "
+        "eval/benchmark development, summarize it as running/inspecting "
+        "evaluation or test cases under the real engineering project — NEVER "
+        "treat those mock test-case scenarios as the user's real business "
+        "tasks, decisions, or open questions.\n"
+        "3. Routine low-signal browsing (reading tech news, Bing daily quiz/"
         "rewards, casual scrolling) should be omitted or mentioned in at most "
         "a few words — never treat them as main work.\n"
-        "3. Keep summary scannable: one short sentence per distinct task. "
+        "4. Keep summary scannable: one short sentence per distinct task. "
         "Preserve the user's language (Chinese or English) exactly as seen. "
         "Return JSON only."
     )
@@ -744,10 +759,12 @@ class RouterSummarizer:
         router: ModelRouter,
         fallback: Summarizer | None = None,
         tier: Literal["l1", "l2"] = "l1",
+        context_config: ContextConfig | None = None,
     ) -> None:
         self.router = router
         self.fallback = fallback if fallback is not None else HeuristicSummarizer()
         self.tier = tier
+        self.context_config = context_config or ContextConfig()
 
     # ------------------------------------------------------------- prompts
     @staticmethod
@@ -759,7 +776,10 @@ class RouterSummarizer:
         if not body:
             body = "\n".join(_event_prompt_lines(chunk))
         project = compacted.project or chunk.project or "unknown"
+        context_block = self.context_config.format_prompt_block()
+        prefix = f"{context_block}\n\n" if context_block else ""
         return (
+            f"{prefix}"
             f"Project hint: {project}\n"
             f"Start: {self._time_label(compacted.start_ts or chunk.start_ts)}\n"
             f"End: {self._time_label(compacted.end_ts or chunk.end_ts)}\n\n"
@@ -879,7 +899,7 @@ def _aggregate_compression(raw_chars: int, compacted_chars: int) -> float:
     return round(max(0.0, min(1.0, 1.0 - compacted_chars / raw_chars)), 4)
 
 
-def _router_has_profiles(router: Any, tier: Literal["l1", "l2"]) -> bool:
+def _router_has_profiles(router: Any, tier: Literal["l1", "l2", "vlm"]) -> bool:
     """Return whether *router* exposes usable profiles for *tier*.
 
     Real :class:`ModelRouter` instances answer precisely; minimal injected
@@ -910,6 +930,8 @@ class DigestWorker:
         router: ModelRouter | None = None,
         privacy_filter: PrivacyFilter | None = None,
         digestion_config: DigestionConfig | None = None,
+        context_config: ContextConfig | None = None,
+        visual_capture_config: VisualCaptureSettings | None = None,
         lock_timeout: float = LOCK_TIMEOUT_SEC,
     ) -> None:
         config = load_config()
@@ -919,6 +941,16 @@ class DigestWorker:
         self.runtime_dir = _runtime_dir(config, self.memory)
         self.user_config = load_user_config(config.config_path)
         self.digestion = digestion_config or load_digestion_config(self.user_config)
+        self.context_config = (
+            context_config
+            if context_config is not None
+            else load_context_config(self.user_config)
+        )
+        self.visual_capture = (
+            visual_capture_config
+            if visual_capture_config is not None
+            else load_visual_capture_config(self.user_config)
+        )
         self.privacy = privacy_filter or PrivacyFilter(
             PrivacyConfig.from_dict(self.user_config.get("privacy"))
         )
@@ -931,6 +963,8 @@ class DigestWorker:
                 dict(raw_compaction) if isinstance(raw_compaction, Mapping) else {}
             )
             compaction_data.setdefault("max_token_budget", self.digestion.max_token_budget)
+            if self.context_config.test_hosts and "test_hosts" not in compaction_data:
+                compaction_data["test_hosts"] = list(self.context_config.test_hosts)
             self.compactor = Compactor(
                 self.privacy, CompactionConfig.from_dict(compaction_data)
             )
@@ -944,7 +978,11 @@ class DigestWorker:
         elif (os.environ.get(ENV_SUMMARIZER) or "").strip().lower() == "heuristic":
             self.summarizer = HeuristicSummarizer()
         elif self.router is not None and _router_has_profiles(self.router, "l1"):
-            self.summarizer = RouterSummarizer(self.router, fallback=self.fallback)
+            self.summarizer = RouterSummarizer(
+                self.router,
+                fallback=self.fallback,
+                context_config=self.context_config,
+            )
         else:
             self.summarizer = build_summarizer()
 
@@ -1060,6 +1098,7 @@ class DigestWorker:
         cursor_before = self.memory.get_cursor(self.cursor_name)
 
         summaries: list[ChunkSummary] = []
+        completed_chunks: list[Chunk] = []
         sessions_created = 0
         skipped_empty_chunks = 0
         prompt_tokens = 0
@@ -1068,9 +1107,22 @@ class DigestWorker:
         compacted_chars = 0
         models: list[str] = []
         compaction: list[dict[str, Any]] = []
+        status = "ok"
+        error = ""
 
         for chunk in settled:
             compacted = self._compact(chunk)
+            vlm_summary, vlm_response = self._enrich_with_vlm(chunk, dry_run=dry_run)
+            if vlm_summary:
+                vlm_block = f"\n\n## Visual Timeline (VLM)\n{vlm_summary}"
+                compacted.prompt_text = (compacted.prompt_text + vlm_block).strip()
+                compacted.has_signal = True
+            if vlm_response is not None:
+                prompt_tokens += int(vlm_response.usage.prompt_tokens)
+                completion_tokens += int(vlm_response.usage.completion_tokens)
+                if vlm_response.model:
+                    models.append(vlm_response.model)
+
             stats = compacted.stats
             raw_chars += int(stats.raw_chars)
             compacted_chars += int(stats.compacted_chars)
@@ -1088,11 +1140,22 @@ class DigestWorker:
             if not compacted.has_signal:
                 # Pure noise: never spend tokens, but consume the events.
                 skipped_empty_chunks += 1
+                completed_chunks.append(chunk)
                 continue
 
-            summary, response = self._summarize(
-                chunk, compacted=compacted, profile_override=profile_override
-            )
+            try:
+                summary, response = self._summarize(
+                    chunk, compacted=compacted, profile_override=profile_override
+                )
+            except Exception as exc:
+                # When L1 is backed by an LLM router, do not silently degrade
+                # to heuristic summaries and advance the cursor; keep the
+                # failed chunk (and later chunks) unconsumed so the next run
+                # retries once the LLM/network recovers.
+                status = "error"
+                error = str(exc) or exc.__class__.__name__
+                break
+
             summaries.append(summary)
             if response is not None:
                 prompt_tokens += int(response.usage.prompt_tokens)
@@ -1100,6 +1163,7 @@ class DigestWorker:
                 if response.model:
                     models.append(response.model)
 
+            completed_chunks.append(chunk)
             if dry_run:
                 continue
             self.memory.insert_session(
@@ -1116,8 +1180,8 @@ class DigestWorker:
             )
             sessions_created += 1
 
-        processed_events = [event for chunk in settled for event in chunk.events]
-        patterns = self._build_patterns(processed_events, settled)
+        processed_events = [event for chunk in completed_chunks for event in chunk.events]
+        patterns = self._build_patterns(processed_events, completed_chunks)
         patterns_written = 0
         if not dry_run:
             for pattern in patterns:
@@ -1131,7 +1195,7 @@ class DigestWorker:
                 patterns_written += 1
             if processed_events:
                 # Only ever advance over chunks we fully processed; held-back
-                # (unsettled) chunks and their events stay for the next run.
+                # (unsettled) or failed chunks stay for the next run.
                 self.memory.set_cursor(self.cursor_name, processed_events[-1].id)
 
         cursor_after = (
@@ -1157,6 +1221,8 @@ class DigestWorker:
             compacted_chars=compacted_chars,
             compression_ratio=_aggregate_compression(raw_chars, compacted_chars),
             compaction=compaction,
+            status=status,
+            error=error,
         )
 
     # ------------------------------------------------------------ internals
@@ -1197,6 +1263,79 @@ class DigestWorker:
             return list(timeline.get("spans") or [])
         return list(timeline or [])
 
+    VLM_SYSTEM_PROMPT = (
+        "You are a concise desktop activity visual analyzer (Dayflow-style). "
+        "Given chronological screenshots from one work session, return JSON: "
+        '{"visual_summary": "2-4 short sentences describing what the user '
+        'was actually accomplishing across apps/windows"}. '
+        "Distinguish real engineering/writing work from mock test cases or "
+        "benchmark prompts displayed inside a test/Agent UI. Preserve the "
+        "user's language (Chinese or English). Return JSON only."
+    )
+
+    def _enrich_with_vlm(
+        self, chunk: Chunk, *, dry_run: bool
+    ) -> tuple[str, LLMResponse | None]:
+        """Consume ``pending_vlm`` keyframes for *chunk* in ``vlm``/``hybrid`` mode."""
+        if not self.visual_capture.uses_vlm or self.router is None:
+            return "", None
+        if not _router_has_profiles(self.router, "vlm"):
+            return "", None
+        getter = getattr(self.raw, "get_pending_vlm_frames", None)
+        if not callable(getter):
+            return "", None
+        frames = getter(chunk.start_ts, chunk.end_ts, limit=32)
+        if not frames:
+            return "", None
+
+        readable = [
+            frame
+            for frame in frames
+            if frame.get("file_path") and Path(frame["file_path"]).is_file()
+        ]
+        if not readable:
+            return "", None
+
+        max_frames = max(1, int(self.visual_capture.vlm_max_frames_per_chunk))
+        if len(readable) > max_frames:
+            step = (len(readable) - 1) / max(1, max_frames - 1)
+            indices = sorted({round(i * step) for i in range(max_frames)})
+            sampled = [readable[idx] for idx in indices]
+        else:
+            sampled = readable
+
+        context_block = self.context_config.format_prompt_block()
+        frame_lines = [
+            f"- {_format_local_time(f['ts'])} | {f.get('app', '')} | {f.get('window_title', '')}"
+            for f in sampled
+        ]
+        user_prompt = (
+            (f"{context_block}\n\n" if context_block else "")
+            + "Chronological screenshots in this session:\n"
+            + "\n".join(frame_lines)
+        )
+        try:
+            response = self.router.complete_vision_json(
+                tier="vlm",
+                system_prompt=self.VLM_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                image_paths=[f["file_path"] for f in sampled],
+            )
+        except Exception as exc:
+            warnings.warn(f"VLM visual summary failed ({exc}); continuing without VLM")
+            return "", None
+
+        summary = str(response.parsed_json.get("visual_summary") or "").strip()
+        if not dry_run:
+            marker = getattr(self.raw, "mark_vlm_frames_done", None)
+            if callable(marker):
+                marker(
+                    [f["id"] for f in frames],
+                    summary=summary,
+                    delete_files=self.visual_capture.vlm_delete_after_digest,
+                )
+        return summary, response
+
     def _summarize(
         self,
         chunk: Chunk,
@@ -1204,15 +1343,11 @@ class DigestWorker:
         profile_override: str | None = None,
     ) -> tuple[ChunkSummary, LLMResponse | None]:
         if isinstance(self.summarizer, RouterSummarizer):
-            try:
-                if compacted is None:
-                    compacted = self._compact(chunk)
-                return self.summarizer.summarize_compacted(
-                    compacted, chunk, profile_override
-                )
-            except Exception as exc:
-                warnings.warn(f"router summarizer failed ({exc}); using heuristic fallback")
-                return self.fallback.summarize(chunk), None
+            if compacted is None:
+                compacted = self._compact(chunk)
+            return self.summarizer.summarize_compacted(
+                compacted, chunk, profile_override
+            )
 
         try:
             return self.summarizer.summarize(chunk), None
@@ -1299,11 +1434,23 @@ def _clip_text(value: Any, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
+def _format_local_time(ts_ms: Any) -> str:
+    try:
+        value = int(ts_ms)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d %H:%M")
+
+
 def _session_prompt_item(session: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "id": session.get("id"),
         "start_ts": session.get("start_ts"),
         "end_ts": session.get("end_ts"),
+        "start_time": _format_local_time(session.get("start_ts")),
+        "end_time": _format_local_time(session.get("end_ts")),
         "title": _clip_text(session.get("title"), 300),
         "summary": _clip_text(session.get("summary"), 1500),
         "project": str(session.get("project") or ""),
@@ -1355,15 +1502,28 @@ class ConsolidationWorker:
         "tasks. Exclude passive group-chat chatter where the user did not "
         "participate, and do not store other people's unrelated projects or "
         "incidents as the user's memories.\n"
-        "2. Omit or briefly mention routine low-value browsing (news reading, "
+        "2. Distinguish real engineering/product work from evaluation or test "
+        "samples: if sessions show standardized benchmark/eval prompts (e.g., "
+        "inputs/... -> output/..., fictional companies, mock tasks like "
+        "contract review, scheduling, PPT generation, retail analytics, or "
+        "coding puzzles) executed inside an Agent UI or on "
+        "environment_context.test_hosts, NEVER create standalone project or "
+        "open_question memories for those mock sample tasks and NEVER put "
+        "sample topics in daily_digest.title. Attribute them to the user's "
+        "actual evaluation/testing workstream instead.\n"
+        "3. Pay attention to each session's local start_time and end_time: "
+        "anchor daily_digest.title and summary on the latest day's main "
+        "workstreams, and explicitly note if an item occurred the previous "
+        "evening instead of letting spillover dominate today's title.\n"
+        "4. Omit or briefly mention routine low-value browsing (news reading, "
         "daily quizzes/check-ins); keep daily_digest.narrative focused on the "
         "user's real mainlines and unfinished personal tasks (one short item "
         "per distinct topic).\n"
-        "3. Use add for new durable facts about the user's own projects/"
+        "5. Use add for new durable facts about the user's own projects/"
         "decisions/preferences/todos, update to refine an existing memory "
         "with the same category+key, and deprecate when contradicted or "
         "obsolete. Keep each key short and stable.\n"
-        "4. For daily_digest.reflections: be direct and point out real flaws "
+        "6. For daily_digest.reflections: be direct and point out real flaws "
         "first (e.g., vague or ambiguous AI prompts that caused rework, blunt/"
         "impolite/defensive replies to colleagues or clients, or avoidable "
         "workflow friction), AND always follow with a concrete, constructive "
@@ -1371,7 +1531,7 @@ class ConsolidationWorker:
         "concrete evidence from raw_evidence or new_sessions — never invent "
         "quotes or output generic platitudes. Return 0-4 high-signal items "
         "(empty list if no solid evidence today).\n"
-        "5. Preserve the user's language (Chinese or English) exactly as seen. "
+        "7. Preserve the user's language (Chinese or English) exactly as seen. "
         "Return JSON only, with no prose or code fences."
     )
 
@@ -1384,6 +1544,7 @@ class ConsolidationWorker:
         lock_timeout: float = LOCK_TIMEOUT_SEC,
         daily_report_config: DailyReportConfig | None = None,
         digestion_config: DigestionConfig | None = None,
+        context_config: ContextConfig | None = None,
     ) -> None:
         config = load_config()
         self.config = config
@@ -1400,6 +1561,11 @@ class ConsolidationWorker:
             daily_report_config
             if daily_report_config is not None
             else load_daily_report_config(self.user_config)
+        )
+        self.context_config = (
+            context_config
+            if context_config is not None
+            else load_context_config(self.user_config)
         )
         self.privacy = PrivacyFilter(
             PrivacyConfig.from_dict(self.user_config.get("privacy"))
@@ -1469,6 +1635,10 @@ class ConsolidationWorker:
                     _memory_prompt_item(memory) for memory in memories
                 ],
             }
+            if not self.context_config.is_empty:
+                prompt_payload["environment_context"] = (
+                    self.context_config.to_prompt_dict()
+                )
             if raw_evidence:
                 prompt_payload["raw_evidence"] = raw_evidence
             user_prompt = json.dumps(

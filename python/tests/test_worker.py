@@ -748,7 +748,7 @@ def test_digest_router_falls_back_across_profiles_and_records_tokens(
         instance.memory.close()
 
 
-def test_digest_falls_back_to_heuristic_when_all_router_profiles_fail(
+def test_digest_stops_without_advancing_cursor_when_all_router_profiles_fail(
     seeded_raw, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
@@ -763,13 +763,130 @@ def test_digest_falls_back_to_heuristic_when_all_router_profiles_fail(
     )
     instance = _worker(seeded_raw, tmp_path, router=router)
     try:
-        with pytest.warns(UserWarning):
-            result = instance.run()
-        assert result.sessions_created == 2
+        result = instance.run()
+        assert result.status == "error"
+        assert result.error
+        assert result.sessions_created == 0
+        assert result.cursor_after == result.cursor_before == 0
         assert result.model_used == ""
         assert result.prompt_tokens == 0
-        assert all("memex" in summary["title"] for summary in result.summaries)
-        assert instance.memory.get_counts()["sessions"] == 2
+        assert instance.memory.get_counts()["sessions"] == 0
+        runs = instance.memory.get_recent_digest_runs(run_type="l1")
+        assert runs[0]["status"] == "error"
+        assert runs[0]["error"]
+    finally:
+        instance.memory.close()
+
+
+def test_digest_and_consolidation_inject_context_config_and_local_times(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    from memex.config import ContextConfig
+
+    monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
+    l1_prompts: list[str] = []
+
+    def l1_transport(url, payload, headers, timeout):
+        l1_prompts.append(payload["messages"][1]["content"])
+        return (
+            200,
+            {
+                "model": "primary-model",
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "title": "eval miniapp work",
+                                    "summary": "Tested local-model-eval.",
+                                    "project": "blade-agent",
+                                    "people": [],
+                                    "decisions": [],
+                                    "open_questions": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    ctx = ContextConfig(
+        user_context="Blade Agent & local-model-eval engineering",
+        test_hosts=("192.168.130.8",),
+    )
+    router = _router(
+        {"primary": _profile("primary", "primary-model")},
+        l1=("primary",),
+        transport=l1_transport,
+    )
+    raw_store = RawStore(seeded_raw.path)
+    instance = DigestWorker(
+        raw_store=raw_store,
+        memory_store=MemoryStore(tmp_path / "memory.db"),
+        router=router,
+        context_config=ctx,
+    )
+    try:
+        res = instance.run()
+        assert res.status == "ok"
+        assert l1_prompts
+        assert "Blade Agent & local-model-eval engineering" in l1_prompts[0]
+        assert "192.168.130.8" in l1_prompts[0]
+
+        l2_payloads: list[dict] = []
+
+        def l2_transport(url, payload, headers, timeout):
+            l2_payloads.append(json.loads(payload["messages"][1]["content"]))
+            return (
+                200,
+                {
+                    "model": "l2-model",
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 15},
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "memory_operations": [],
+                                        "daily_digest": {
+                                            "title": "local-model-eval",
+                                            "summary": "Worked on eval miniapp.",
+                                            "narrative": [],
+                                            "highlights": [],
+                                            "open_questions": [],
+                                            "reflections": [],
+                                        },
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                },
+            )
+
+        l2_router = _router(
+            {"l2": _profile("l2", "l2-model")},
+            l2=("l2",),
+            transport=l2_transport,
+        )
+        consolidator = ConsolidationWorker(
+            raw_store=raw_store,
+            memory_store=instance.memory,
+            router=l2_router,
+            context_config=ctx,
+        )
+        l2_res = consolidator.run()
+        assert l2_res.status == "ok"
+        assert len(l2_payloads) == 1
+        assert l2_payloads[0]["environment_context"] == {
+            "user_context": "Blade Agent & local-model-eval engineering",
+            "test_hosts": ["192.168.130.8"],
+        }
+        first_session = l2_payloads[0]["new_sessions"][0]
+        assert len(first_session["start_time"]) == 16  # YYYY-MM-DD HH:MM
+        assert len(first_session["end_time"]) == 16
     finally:
         instance.memory.close()
 
@@ -971,3 +1088,130 @@ def test_consolidation_no_new_sessions_makes_no_llm_call(tmp_path: Path) -> None
         assert memory.get_recent_digest_runs(run_type="l2") == []
     finally:
         memory.close()
+
+
+def test_compaction_throttles_test_hosts_and_routes_terminal_ocr() -> None:
+    from memex.compaction import CompactionConfig, Compactor
+    from memex.privacy import PrivacyConfig, PrivacyFilter
+
+    compactor = Compactor(
+        PrivacyFilter(PrivacyConfig()),
+        CompactionConfig(test_hosts=("192.168.130.8",), max_test_host_page_chars=80),
+    )
+    long_prompt = "请阅读当前工作区 inputs/staff_roster.csv " + ("排班约束说明 " * 50)
+    events = [
+        {
+            "id": 1,
+            "ts": BASE_TS,
+            "source": "browser",
+            "event_type": "page_content",
+            "app": "browser",
+            "context_key": "192.168.130.8",
+            "text_content": long_prompt,
+            "payload": {
+                "url": "http://192.168.130.8:8020/agent",
+                "domain": "192.168.130.8",
+                "title": "Blade Agent",
+            },
+        },
+        {
+            "id": 2,
+            "ts": BASE_TS + 1000,
+            "source": "terminal",
+            "event_type": "screen_ocr",
+            "app": "com.googlecode.iterm2",
+            "context_key": "agy — blade-agent",
+            "text_content": "修复 local-model-eval 评测小程序 PR #5304",
+            "payload": {"window_title": "agy — blade-agent"},
+        },
+    ]
+    compacted = compactor.compact_chunk(events, [], project="blade-agent")
+    assert "[input] 修复 local-model-eval 评测小程序 PR #5304" in compacted.prompt_text
+    assert "## IM / Screen" not in compacted.prompt_text
+    # Browser excerpt from test host should be throttled well below 550 chars.
+    assert len(compacted.prompt_text) < 400
+
+
+def test_digest_vlm_hybrid_mode_consumes_pending_vlm_frames(
+    seeded_raw, tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from memex.config import LLMConfig, VisualCaptureSettings
+
+    monkeypatch.delenv("MEMEX_SUMMARIZER", raising=False)
+
+    # Seed one pending_vlm frame with a dummy JPEG inside the first chunk's time range.
+    img_path = tmp_path / "frame1.jpg"
+    img_path.write_bytes(b"\xff\xd8\xff\xe0dummy-jpeg-bytes")
+    with sqlite3.connect(seeded_raw.path) as conn:
+        first_ts = conn.execute("SELECT MIN(ts) FROM events").fetchone()[0]
+        conn.execute(
+            "INSERT INTO media_frames (ts, app, window_title, phash, file_path, ocr_text, ocr_status, expired) "
+            "VALUES (?, ?, ?, ?, ?, '', 'pending_vlm', 0)",
+            (first_ts, "com.googlecode.iterm2", "agy — memex", "abcd", str(img_path)),
+        )
+        conn.commit()
+
+    seen_models: list[str] = []
+    l1_prompts: list[str] = []
+
+    def transport(url, payload, headers, timeout):
+        model = payload["model"]
+        seen_models.append(model)
+        content = payload["messages"][1]["content"]
+        if model == "vlm-model":
+            assert isinstance(content, list)
+            assert any(part.get("type") == "image_url" for part in content)
+            return (
+                200,
+                _completion(
+                    {"visual_summary": "User was coding local-model-eval in iTerm2."},
+                    usage={"prompt_tokens": 50, "completion_tokens": 15},
+                ),
+            )
+        l1_prompts.append(content)
+        return (
+            200,
+            _completion(
+                {
+                    "title": "local-model-eval coding",
+                    "summary": "Worked on local-model-eval.",
+                    "project": "blade-agent",
+                    "people": [],
+                    "decisions": [],
+                    "open_questions": [],
+                },
+                usage={"prompt_tokens": 40, "completion_tokens": 10},
+            ),
+        )
+
+    router = ModelRouter(
+        LLMConfig(
+            profiles={
+                "l1": _profile("l1", "l1-model"),
+                "vlm": _profile("vlm", "vlm-model"),
+            },
+            l1_models=("l1",),
+            vlm_models=("vlm",),
+        ),
+        transport=transport,
+    )
+    raw_store = RawStore(seeded_raw.path)
+    worker = DigestWorker(
+        raw_store=raw_store,
+        memory_store=MemoryStore(tmp_path / "memory.db"),
+        router=router,
+        visual_capture_config=VisualCaptureSettings(
+            enabled=True, mode="hybrid", vlm_max_frames_per_chunk=4, vlm_delete_after_digest=True
+        ),
+    )
+    try:
+        res = worker.run()
+        assert res.status == "ok"
+        assert "vlm-model" in seen_models
+        assert any("Visual Timeline (VLM)" in p for p in l1_prompts)
+        assert any("local-model-eval in iTerm2" in p for p in l1_prompts)
+        assert not img_path.exists()
+        assert raw_store.get_pending_vlm_frames(0, 10**15) == []
+    finally:
+        worker.memory.close()

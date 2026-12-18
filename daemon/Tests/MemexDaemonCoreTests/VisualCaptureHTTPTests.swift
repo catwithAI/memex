@@ -147,7 +147,7 @@ import Testing
 
         let visual = try #require(before["visual_capture"] as? [String: Any])
         #expect(visual["enabled"] as? Bool == true)
-        #expect(visual["target_apps"] as? [String] == ["dingtalk", "feishu", "slack"])
+        #expect(visual["target_apps"] as? [String] == ["dingtalk", "feishu", "slack", "terminal"])
         #expect(visual["ocr_always"] as? Bool == false)
 
         #expect(router.handle(HTTPRequest(method: "POST", path: "/v1/ocr/flush")).status == 200)
